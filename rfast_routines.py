@@ -1,12 +1,14 @@
-import lblabc_input
 import math
 import os
-import numpy    as     np
-from   scipy    import interpolate
-from astropy.io import ascii
+import h5py
+import numpy             as     np
+from   scipy             import interpolate
+from astropy.io          import ascii
+from more_itertools      import collapse
 from rfast_opac_routines import opacities_read
 from rfast_opac_routines import cia_read
 from rfast_opac_routines import rayleigh
+from scipy.interpolate   import RegularGridInterpolator
 #
 #
 # flux adding routine for non-emitting, inhomogeneous, scattering atmosphere
@@ -58,9 +60,9 @@ def flxadd(dtau,g,omega,As,layp=-1):
     id    = np.where(d != 0)
     if id[0].size != 0:
       Ainf[id] = np.divide(2/3*b[id] - a[id],d[id])
-    d     = 1 - np.multiply(np.exp(-2*np.multiply(np.multiply(a[ic],b[ic]),dtau[ic])),np.power(Ainf[ic],2)) # another convenient definition
+    d     = 1 - np.multiply(np.exp(-2*np.multiply(np.multiply(a[ic],b[ic]),dtau[ic])),np.multiply(Ainf[ic],Ainf[ic])) # another convenient definition
     r[ic] = np.divide(np.multiply(Ainf[ic],(1 - np.exp(-2*np.multiply(np.multiply(a[ic],b[ic]),dtau[ic])))),d)
-    t[ic] = np.divide(np.multiply(1 - np.power(Ainf[ic],2),np.exp(-np.multiply(np.multiply(a[ic],b[ic]),dtau[ic]))),d)
+    t[ic] = np.divide(np.multiply(1 - np.multiply(Ainf[ic],Ainf[ic]),np.exp(-np.multiply(np.multiply(a[ic],b[ic]),dtau[ic]))),d)
 
 # lower boundary condition
   Ru[:,Nlay] = As
@@ -148,9 +150,9 @@ def flxadd_em(dtau,g,omega,lam,T,Ts,em,layp=-1):
     id0   = np.where(d != 0)
     if id0[0].size != 0:
       Ainf[id0] = np.divide(2/3*b[id0] - f[id0],d[id0])
-    d     = 1 - np.multiply(np.exp(-2*np.multiply(np.multiply(f[ic],b[ic]),dtau[ic])),np.power(Ainf[ic],2)) # another convenient definition
+    d     = 1 - np.multiply(np.exp(-2*np.multiply(np.multiply(f[ic],b[ic]),dtau[ic])),np.multiply(Ainf[ic],Ainf[ic])) # another convenient definition
     r[ic] = np.divide(np.multiply(Ainf[ic],(1 - np.exp(-2*np.multiply(np.multiply(f[ic],b[ic]),dtau[ic])))),d)
-    t[ic] = np.divide(np.multiply(1 - np.power(Ainf[ic],2),np.exp(-np.multiply(np.multiply(f[ic],b[ic]),dtau[ic]))),d)
+    t[ic] = np.divide(np.multiply(1 - np.multiply(Ainf[ic],Ainf[ic]),np.exp(-np.multiply(np.multiply(f[ic],b[ic]),dtau[ic]))),d)
 
 # layer absorptivity
   a   = id - r - t
@@ -220,206 +222,298 @@ def flxadd_em(dtau,g,omega,lam,T,Ts,em,layp=-1):
 #    omega    - layer single scattering albedo [Nlam,Nlay]
 # dtau_ray    - layer rayleigh scattering optical depth [Nlam,Nlay]
 # dtau_cld    - layer cloud extinction optical depth [Nlam,Nlay]
-#       gc    - packaged 1st, 2nd, and 3rd cloud scattering moments, each [Nlam,Nlay]
-#     phfc    - 0 -> henyey-greenstein | 1-> two-term hg
+#       gc    - cloud scattering asymmetry parameter [Nlam,Nlay]
 #       As    - surface albedo
-#    alpha    - phase angle (deg)
-#   threeD    - contains points/weights for gauss-tchebyshev integration
-#
-# optional:
-#
-#    r,t,a    - return layer reflectivity, transmissivity, and/or absorptivity if layp = True [Nlam,Nlay]
+#      mu0    - solar zenith angle cosine
+#      mu1    - observer zenith angle cosine
+#   cosphi    - cosine of azimuth angle difference
+# interp_beta - henyey-greenstein backscatter function interpolation function
 #
 # outputs:
 #
 #      Ap     - planetary reflectivity (geometric albedo x phase function)
 #
-def flxadd_3d(dtau,g,omega,dtau_ray,dtau_cld,gc,phfc,As,alpha,threeD,layp=-1):
+def flxadd_dir(dtau,g,omega,dtau_ray,dtau_cld,gc,As,brdf,mu0,mu1,cosphi,interp_beta):
 
 # small dtau to prevent divide by zero
   small_tau = 1.e-7
-
-# unpack cloud moments
-  gc1,gc2,gc3 = gc
 
 # determine number of atmospheric layers, wavelength points
   Nlay = dtau.shape[1]
   Nlam = dtau.shape[0]
   Nlev = Nlay + 1
 
-# unpack gauss and tchebyshev points and weights
-  thetaG,thetaT,wG,wT = threeD
-
-# phase angle in radians
-  ar = alpha*np.pi/180.
-
-# diffusivity factor (3/2 for underlying derivation)
-#  D  = 1.5
-
 # initialize variables
   r     = np.zeros([Nlam,Nlay])
   t     = np.zeros([Nlam,Nlay])
-  a     = np.zeros([Nlam,Nlay])
-  su    = np.zeros([Nlam,Nlay])
-  sd    = np.zeros([Nlam,Nlay])
   id    = np.zeros([Nlam,Nlay])
-  dBlam = np.zeros([Nlam,Nlay])
-  Rd    = np.zeros([Nlam,Nlev])
-  Sd    = np.zeros([Nlam,Nlev])
   Ru    = np.zeros([Nlam,Nlev])
-  Su    = np.zeros([Nlam,Nlev])
 
 # identitity matrix
   id[:,:] = 1.
 
-# special case for single-scattering albedo of unity
+# integrated optical depths
+  tau        = np.zeros([Nlam,Nlev])
+  tau[:,1:]  = np.cumsum(dtau,axis=1)
+
+# initialize reflectance variable; toa flux is assumed unity
+  F0  = 1.             # normal incidence flux
+  Ap  = np.zeros(Nlam) # planetary reflectivity
+
+# back-scatter function
+  gf         = np.ravel(g)
+  mu0f       = np.zeros(Nlam*Nlay)
+  mu0f[:]    = mu0
+  beta0      = interp_beta(np.column_stack((gf,mu0f))).reshape([Nlam,Nlay])
+
+# repeat-use terms, to speed things up
+  gg   = np.multiply(g,g)
+  omgg = np.multiply(omega,gg)
+
+# direct beam treatment
+  Idir0 = F0*np.exp(-tau/mu0)  # downwelling direct solar intensity at each level
+  brdf0 = brdf(mu0,mu1,np.pi-np.arccos(cosphi))
+  Isur  = brdf0*mu0*Idir0[:,-1]*np.exp(-tau[:,-1]/mu1)
+
+# m&w80 gamma_3 and gamma_4
+  gam3 = np.copy(beta0)
+  gam4 = 1 - beta0
+
+# m&w80 gamma_1
+  num  = 7 - 3*gg - np.multiply(omega,4+3*g) + np.multiply(omgg,4*beta0+3*g)
+  den  = 4*(1 - gg*(1 - mu0))
+  gam1 = np.divide(num,den)
+
+# m&w80 gamma_2
+  num  = 1 - gg - np.multiply(omega,4-3*g) - np.multiply(omgg,4*beta0+3*g-4)
+  gam2 = -np.divide(num,den)
+
+# intermediate parameters from m&w80
+  al1  = np.multiply(gam1,gam4) + np.multiply(gam2,gam3)
+  al2  = np.multiply(gam1,gam3) + np.multiply(gam2,gam4)
+  k    = np.zeros([Nlam,Nlay])
+  ik   = np.where(gam1 > gam2)
+  if ik[0].size !=0:
+    k[ik] = np.sqrt(np.multiply(gam1[ik],gam1[ik]) - np.multiply(gam2[ik],gam2[ik]))
+
+# prevent divide by zero in m&w80 eqn (14) and (15)
+  ic   = np.where(np.multiply(k,k)*(mu0**2) == 1)
+  if ic[0].size !=0:
+    k[ic] = 1.01*k[ic] # slightly nudge k to prevent divide by zero
+
+# special case for single-scattering albedo of unity; m&w80 eqn (24)
   ic = np.where(omega == 1)
   if ic[0].size !=0:
-    r[ic] = 3/4*np.divide(np.multiply(1-g[ic],dtau[ic]),1 + np.multiply(3/4*(1-g[ic]),dtau[ic]))
-    t[ic] = np.divide(1,1 + np.multiply(3/4*(1-g[ic]),dtau[ic]))
+    num   = np.multiply(gam1[ic],dtau[ic]) + np.multiply(gam3[ic]-gam1[ic]*mu0,1-np.exp(-dtau[ic]/mu0))
+    r[ic] = np.divide(num,1+np.multiply(gam1[ic],dtau[ic]))
+    t[ic] = 1 - r[ic]
 
 # more general case
   ic = np.where(omega != 1)
-  if (ic[0].size !=0):
+  if ic[0].size !=0:
 
-#   intermediate quantities for computing layer radiative properties
-    f     = np.zeros([Nlam,Nlay])
-    b     = np.zeros([Nlam,Nlay])
-    d     = np.zeros([Nlam,Nlay])
-    Ainf  = np.zeros([Nlam,Nlay])
-    f[ic] = np.sqrt(1-omega[ic])
-    b[ic] = 3/2*np.sqrt((1-np.multiply(omega[ic],g[ic])))
-    d     = f + 2/3*b # convenient definition
-    id0   = np.where(d != 0)
-    if id0[0].size != 0:
-      Ainf[id0] = np.divide(2/3*b[id0] - f[id0],d[id0])
-    d     = 1 - np.multiply(np.exp(-2*np.multiply(np.multiply(f[ic],b[ic]),dtau[ic])),np.power(Ainf[ic],2)) # another convenient definition
-    r[ic] = np.divide(np.multiply(Ainf[ic],(1 - np.exp(-2*np.multiply(np.multiply(f[ic],b[ic]),dtau[ic])))),d)
-    t[ic] = np.divide(np.multiply(1 - np.power(Ainf[ic],2),np.exp(-np.multiply(np.multiply(f[ic],b[ic]),dtau[ic]))),d)
+    # layer reflectivity; m&w80 eqn. (14)
+    den   = np.multiply(1-np.multiply(k[ic],k[ic])*mu0*mu0,k[ic]+gam1[ic] + np.multiply(k[ic]-gam1[ic],np.exp(-2*np.multiply(k[ic],dtau[ic]))))
+    fac1  = np.divide(omega[ic],den)
+    fac2  = np.multiply(1-k[ic]*mu0,al2[ic]+np.multiply(k[ic],gam3[ic]))
+    fac2  = fac2 - np.multiply(np.multiply(1+k[ic]*mu0,al2[ic]-np.multiply(k[ic],gam3[ic])),np.exp(-2*np.multiply(k[ic],dtau[ic])))
+    fac2  = fac2 - 2*np.multiply(np.multiply(k[ic],gam3[ic]-al2[ic]*mu0),np.exp(-np.multiply(dtau[ic],k[ic]+1/mu0)))
+    r[ic] = np.multiply(fac1,fac2)
 
-# layer absorptivity
-  a   = id - r - t
-  ia0 = np.where(a == 0)
-  if ia0[0].size != 0:
-    a[ia0] = 1 - np.exp(-small_tau)
+    # layer transmissivity; m&w80 eqn. (15)
+    fac2  = np.multiply(np.multiply(1+k[ic]*mu0,al1[ic]+np.multiply(k[ic],gam4[ic])),np.exp(-dtau[ic]/mu0))
+    fac2  = fac2 - np.multiply(np.multiply(1-k[ic]*mu0,al1[ic]-np.multiply(k[ic],gam4[ic])),np.exp(-np.multiply(2*k[ic]+1/mu0,dtau[ic])))
+    fac2  = fac2 - 2*np.multiply(np.multiply(k[ic],gam4[ic]+al1[ic]*mu0),np.exp(-np.multiply(dtau[ic],k[ic])))
+    t[ic] = np.exp(-dtau[ic]/mu0) - np.multiply(fac1,fac2)
 
-# fraction of scattering in each layer due to Rayleigh [Nlam x Nlay]
-  fray      = np.zeros([Nlam,Nlay])
-  fray[:,:] = 1.
-  ic0       = np.where(dtau_cld > small_tau)
-  cld       = False
-  if (ic0[0].size != 0):
-    cld  = True
-    fray = np.divide(dtau_ray,np.multiply(omega,dtau))
+# lower boundary condition: reflectivity of surface is As
+  Ru[:,Nlev-1] = As
+
+# add reflectivity and source terms upwards
+  for kk in range(1,Nlev):
+    k       = Nlev - kk - 1
+    Ru[:,k] = r[:,k]  + t[:,k]**2*Ru[:,k+1]/(1 - r[:,k]*Ru[:,k+1])
+
+# upwelling flux at top of atmosphere
+  Fu = Ru[:,0]*F0*mu0
+
+# plane-parallel medium reflectivity
+  Ap = (Fu + Isur)/F0
+
+  return Ap
+#
+#
+# flux adding routine for inhomogeneous, scattering atmosphere with treatment for direct beam
+#
+# inputs:
+#
+#     dtau    - layer extinction optical depth [Nlam,Nlay]
+#        g    - layer asymmetry parameter [Nlam,Nlay]
+#    omega    - layer single scattering albedo [Nlam,Nlay]
+# dtau_ray    - layer rayleigh scattering optical depth [Nlam,Nlay]
+# dtau_cld    - layer cloud extinction optical depth [Nlam,Nlay]
+#       gc    - packaged 1st, 2nd, and 3rd cloud scattering moments, each [Nlam,Nlay]
+#       As    - surface albedo
+#    alpha    - phase angle (deg)
+#   threeD    - contains points/weights for gauss-tchebyshev integration
+# interp_beta - henyey-greenstein backscatter function interpolation function
+#
+# outputs:
+#
+#      Ap     - planetary reflectivity (geometric albedo x phase function)
+#
+def flxadd_3d(dtau,g,omega,dtau_ray,dtau_cld,gc,As,brdf,alpha,threeD,interp_beta):
+
+# small dtau to prevent divide by zero
+  small_tau = 1.e-7
+
+# unpack gauss and tchebyshev points and weights
+  thetaG,thetaT,wG,wT = threeD
+
+# determine number of atmospheric layers, wavelength points
+  Nlay = dtau.shape[1]
+  Nlam = dtau.shape[0]
+  Nlev = Nlay + 1
+
+# initialize variables
+  r     = np.zeros([Nlam,Nlay])
+  t     = np.zeros([Nlam,Nlay])
+  id    = np.zeros([Nlam,Nlay])
+  Ru    = np.zeros([Nlam,Nlev])
+
+# identitity matrix
+  id[:,:] = 1.
+
+# integrated optical depth
+  tau        = np.zeros([Nlam,Nlev])
+  tau[:,1:]  = np.cumsum(dtau,axis=1)
+
+# phase angle in radians
+  ar = alpha*np.pi/180.
 
 # scattering angle (trivial here -- general logic commented out below)
   cosTh = np.cos(np.pi - ar)
 
-# integrated optical depths
-  tau        = np.zeros([Nlam,Nlev])
-  tau[:,1:]  = np.cumsum(dtau,axis=1)
-  taum       = 0.5*(tau[:,1:] + tau[:,:-1]) # integrated optical depth to mid-levels [Nlam x Nlay]
-  ftau       = dtau/2*np.exp(-dtau)         # direct beam correction term
-
-# pixel geometry-insensitive cloud scattering terms
-  if cld:
-    if (phfc == 0): # single-term henyey-greenstein
-      pc = pHG(gc1,cosTh)
-    if (phfc == 1): # improved two-term henyey-greenstein; zhang & li (2016) JQSRT 184:40
-      # defn following Eqn 6 of Z&L2016; note: g = gc1; h = gc2; l = gc3
-      w   = np.power(np.multiply(gc1,gc2)-gc3,2) - np.multiply(4*(gc2-np.power(gc1,2)),np.multiply(gc1,gc3)-np.power(gc2,2))
-      iw0 = np.where(w < 0)
-      if (iw0[0].size != 0):
-        w[iw0] = 1.e-5
-      de  = 2*(gc2-np.power(gc1,2))
-      g1  = np.divide(gc3 - np.multiply(gc1,gc2) + np.power(w,0.5),de) # eqn 7a
-      g2  = np.divide(gc3 - np.multiply(gc1,gc2) - np.power(w,0.5),de) # eqn 7b
-      al  = 0.5*id + np.divide(3*np.multiply(gc1,gc2)-2*np.power(gc1,3)-gc3,2*np.power(w,0.5)) # eqn 7c
-      iw0 = np.where(w < 1.e-4) # avoiding divide by zero in extreme forward scattering case
-      if (iw0[0].size != 0):
-        g1[iw0] = gc1[iw0]
-        g2[iw0] = 0.
-        al[iw0] = 1.
-      ip0 = np.where(np.abs(g2) > np.abs(g1))
-      if (ip0[0].size != 0):
-        g2[ip0] = -g1[ip0]
-      pc = np.multiply(al,pHG(g1,cosTh)) + np.multiply(id-al,pHG(g2,cosTh))
-
-# loop over gauss and tchebyshev points
+# initialize reflectance variable; toa flux is assumed unity
   F0  = 1.             # normal incidence flux
   Ap  = np.zeros(Nlam) # planetary reflectivity
+
+# repeat-use terms, to speed things up
+  gg     = np.multiply(g,g)
+  omgg   = np.multiply(omega,gg)
+  omg3   = 3*np.multiply(omega,g)
+  omggg3 = 3*np.multiply(omgg,g)
+  om4    = 4*omega
+  omgg4  = 4*omgg
+  
+# special cases where omega == 1 and omega != 1
+  ic  = np.where(omega == 1)
+  icn = np.where(omega != 1)
+
+# loop over gauss and tchebyshev points
   for i in range(len(thetaG)):
-    nu     = 0.5*(thetaG[i] - (np.cos(ar)-1)/(np.cos(ar)+1))*(np.cos(ar)+1) # H&L Eqn 9
+    nu     = 0.5*(thetaG[i]*(np.cos(ar)+1) - (np.cos(ar)-1)) # H&L Eqn 9
     for j in range(len(thetaT)):
 
 #     compute solar and observer zenith angles; horak & little (1965)
       mu0    = np.sin(np.arccos(thetaT[j]))*np.cos(np.arcsin(nu)-ar)        # solar incidence; H&L Eqn 1
       mu1    = np.sin(np.arccos(thetaT[j]))*np.cos(np.arcsin(nu))           # observer zenith; H&L Eqn 2
 
-#     convoluted, unneeded geometry to get scattering angle
-      #fac    = ((1-mu0**2)**0.5)*((1-mu1**2)**0.5)
-      #if (fac > 0):
-      #  cosphi = (mu0*mu1 - np.cos(ar))/fac                                 # H&L Eqn 3
-      #  cosTh  = -(mu0*mu1 - fac*cosphi)                                    # scattering angle
-      #else:
-      #  cosTh  = 0.
+#     geometry to get scattering angle
+      fac    = ((1-mu0**2)**0.5)*((1-mu1**2)**0.5)
+      if (fac > 0):
+        cosphi = (mu0*mu1 - np.cos(ar))/fac                                 # H&L Eqn 3
+        if cosphi < -1:
+          cosphi = -1
+        if cosphi > 1:
+          cosphi = 1
+
+#     back-scatter function
+      gf         = np.ravel(g)
+      mu0f       = np.zeros(Nlam*Nlay)
+      mu0f[:]    = mu0
+      beta0      = interp_beta(np.column_stack((gf,mu0f))).reshape([Nlam,Nlay])
 
 #     direct beam treatment
-      Idir0  = F0*np.exp(-(tau[:,0:-1]+ftau)/mu0)                                           # solar intensity that reaches a given layer
-      dIdir  = np.multiply(fray,Idir0)*pray(cosTh)/(4*np.pi)                  # intensity rayleigh scattered to observer in each layer
-      if cld:
-        dIdir = dIdir + np.multiply(np.multiply(id-fray,pc),Idir0)/(4*np.pi)  # intensity cloud scattered to observer in each layer
-      dFdi   = np.multiply(dIdir,np.multiply(omega,id-np.exp(-dtau)))         # layer upwelling flux going into direct beam
-      dIdir  = np.multiply(dIdir,np.multiply(omega,id-np.exp(-dtau/mu1)))     # scale with single scattering albedo, layer optical depth
+      Idir0 = F0*np.exp(-tau/mu0)  # downwelling direct solar intensity at each level
+      brdf0 = brdf(mu0,mu1,np.pi-np.arccos(cosphi))
+      Isur  = brdf0*mu0*Idir0[:,-1]*np.exp(-tau[:,-1]/mu1)
 
-#     direct beam total scattered flux in each layer [Nlam x Nlay]
-      dF = np.multiply(Idir0,np.multiply(omega,id-np.exp(-dtau)))
+#     m&w80 gamma_3 and gamma_4
+      gam3 = np.copy(beta0)
+      gam4 = 1 - beta0
 
-#     portions that enter diffuse up and down streams
-      sd = np.multiply(dF,fray)/2
-      if cld:
-        if (phfc == 0): # single-term henyey-greenstein
-          fdc = (pHG_int(gc1,(1-mu0**2)**0.5) + pHG_int(gc1,-(1-mu0**2)**0.5))/4
-        if (phfc == 1): # improved two-term henyey-greenstein
-          fr   = (pHG_int(g1,(1-mu0**2)**0.5) + pHG_int(g1,-(1-mu0**2)**0.5))/4
-          bk   = (pHG_int(g2,(1-mu0**2)**0.5) + pHG_int(g2,-(1-mu0**2)**0.5))/4
-          fdc  = np.multiply(al,fr) + np.multiply(id-al,bk)
-        sd  = sd + np.multiply(fdc,np.multiply(dF,id-fray))
-      su = dF - sd - dFdi # from conservation
+#     m&w80 gamma_1
+      num  = 7 - 3*gg - om4 - omg3 + omggg3 + np.multiply(omgg,4*beta0)
+      den  = 4*(1 - gg*(1 - mu0))
+      gam1 = np.divide(num,den)
 
-#     upper boundary condition: no downwelling ir flux at TOA
-      Rd[:,0] = 0.
-      Sd[:,0] = 0.
+#     m&w80 gamma_2
+      num  = 1 - gg - om4 + omg3 - omggg3 + omgg4 - np.multiply(omgg,4*beta0)
+      gam2 = -np.divide(num,den)
 
-#     add reflectivity and source terms downwards
-      for k in range(1,Nlev):
-        Rd[:,k] = r[:,k-1]  + t[:,k-1]**2*Rd[:,k-1]/(1 - r[:,k-1]*Rd[:,k-1])
-        Sd[:,k] = sd[:,k-1] + t[:,k-1]*(Sd[:,k-1] + su[:,k-1]*Rd[:,k-1])/(1 - r[:,k-1]*Rd[:,k-1])
+#     intermediate parameters from m&w80
+      al1  = np.multiply(gam1,gam4) + np.multiply(gam2,gam3)
+      al2  = np.multiply(gam1,gam3) + np.multiply(gam2,gam4)
+      k    = np.zeros([Nlam,Nlay])
+      ik   = np.where(gam1 > gam2)
+      if ik[0].size !=0:
+        k[ik] = np.sqrt(np.multiply(gam1[ik],gam1[ik]) - np.multiply(gam2[ik],gam2[ik]))
 
-#     lower boundary condition
+#     prevent divide by zero in m&w80 eqn (14) and (15)
+#      ic   = np.where(np.multiply(k,k)*(mu0**2) == 1)
+#      if ic[0].size !=0:
+#        k[ic] = 1.01*k[ic] # slightly nudge k to prevent divide by zero
+
+#     special case for single-scattering albedo of unity; m&w80 eqn (24)
+      if ic[0].size !=0:
+        num   = np.multiply(gam1[ic],dtau[ic]) + np.multiply(gam3[ic]-gam1[ic]*mu0,1-np.exp(-dtau[ic]/mu0))
+        r[ic] = np.divide(num,1+np.multiply(gam1[ic],dtau[ic]))
+        t[ic] = 1 - r[ic]
+
+#     more general case
+      if icn[0].size !=0:
+
+        # re-used factors
+        kdt    = np.multiply(k[icn],dtau[icn])
+        em2kdt = np.exp(-2*kdt)
+        kg3    = np.multiply(k[icn],gam3[icn])
+        kg4    = np.multiply(k[icn],gam4[icn])
+        emdtm0 = np.exp(-dtau[icn]/mu0)
+        mu0k   = mu0*k[icn]
+        mu0ka1 = np.multiply(mu0k,al1[icn])
+        mu0ka2 = np.multiply(mu0k,al2[icn])
+        muk2g3 = np.multiply(mu0k,kg3)
+        muk2g4 = np.multiply(mu0k,kg3)
+        
+        # layer reflectivity; m&w80 eqn. (14)
+        den    = np.multiply(1-np.multiply(mu0k,mu0k),k[icn] + gam1[icn] + np.multiply(k[icn]-gam1[icn],em2kdt))
+        den[ den == 0 ] = 1e-5 # prevent divide by zero
+        fac1   = np.divide(omega[icn],den)
+        fac2   = al2[icn] + kg3 - mu0ka2 - muk2g3
+        fac2   = fac2 - np.multiply(al2[icn] - kg3 + mu0ka2 - muk2g3,em2kdt)
+        fac2   = fac2 - 2*np.multiply(kg3 - mu0ka2,np.exp(-(kdt+dtau[icn]/mu0)))
+        r[icn] = np.multiply(fac1,fac2)
+
+        # layer transmissivity; m&w80 eqn. (15)
+        fac2   = np.multiply(al1[icn] + kg4 + mu0ka1 + muk2g4,emdtm0)
+        fac2   = fac2 - np.multiply(al1[icn] - kg4 - mu0ka1 + muk2g4,np.multiply(em2kdt,emdtm0))
+        fac2   = fac2 - 2*np.multiply(kg4 + mu0ka1,np.exp(-kdt))
+        t[icn] = emdtm0 - np.multiply(fac1,fac2)
+
+#     lower boundary condition: reflectivity of surface is As
       Ru[:,Nlev-1] = As
-      Su[:,Nlev-1] = As*mu0*F0*np.exp(-tau[:,-1]/mu0)
 
 #     add reflectivity and source terms upwards
       for kk in range(1,Nlev):
         k       = Nlev - kk - 1
         Ru[:,k] = r[:,k]  + t[:,k]**2*Ru[:,k+1]/(1 - r[:,k]*Ru[:,k+1])
-        Su[:,k] = su[:,k] + t[:,k]*(Su[:,k+1] + sd[:,k]*Ru[:,k+1])/(1 - r[:,k]*Ru[:,k+1])
-
-#     attenuate direct beam as it exits atmosphere; sum intensities from each layer
-      dIdir   = np.multiply(dIdir,np.exp(-(tau[:,0:-1]+ftau)/mu1))
-      Idir    = np.sum(dIdir,axis=1)
 
 #     upwelling flux at top of atmosphere
-      Fu = (Su[:,0] + Ru[:,0]*Sd[:,0])/(1 - Ru[:,0]*Rd[:,0])
+      Fu = Ru[:,0]*F0*mu0
 
 #     sum over quadrature points
-      Ap    = Ap + (Idir + Fu/np.pi)*wG[i]*wT[j]
-
-# return additional quantities, if requested
-  if layp != -1:
-    if layp:
-      return Ap*(np.cos(ar) + 1), r, t, a
+      Ap    = Ap + (Isur + Fu/np.pi)*wG[i]*wT[j]
 
   return Ap*(np.cos(ar) + 1)
 #
@@ -446,19 +540,18 @@ def flxadd_3d(dtau,g,omega,dtau_ray,dtau_cld,gc,phfc,As,alpha,threeD,layp=-1):
 #      rayb   - background gas rayleigh cross section relative to Ar
 #         f   - vector of molecular mixing ratios; order: Ar, CH4, CO2, H2, H2O, He, N2, O2, O3
 #        fb   - background gas mixing ratio
+#        mb   - molar mass of background gas (g/mole)
 #       mmr   - if true, interprets mixing ratios as mass mixing ratios; vmrs otherwise
 #        nu   - refractivity at STP (averaged over column)
-#    threeD   - disk integration quantities (Gauss/Tchebyshev points and weights)
+#    rtpars   - parameters for drct or phas radiative transfer (e.g., Gauss/Tchebyshev points and weights)
 #     gasid   - names of radiatively active gases (see set_gas_info)
 # species_l   - names of species to include as line absorbers; options: ch4, co2, h2o, o2, o3
 # species_c   - names of species to include as cia; options: co2, h2, n2, o2
 #       ref   - include refraction in transit case if true
 #       cld   - True -> include cloud ; False -> no cloud
 #       sct   - include forward scattering correction in transit case if true
-#        fc   - cloud fractional coverage
-#        pt   - top-of-cloud pressure (Pa)
-#       dpc   - cloud thickness (Pa)
-#      tauc   - cloud optical thickness (extinction)
+#    dtauc0   - cloud extinction differential optical depth profile at lamc0 (Nlay)
+#     lamc0   - wavelength where dtauc0 is referenced to (um)
 #       src   - source type (diff -> diffuse reflectance; thrm -> thermal sources)
 #        g0   - cloud asymmetry parameter (Nmom x len(lam))
 #        w0   - cloud sungle scattering albedo (len(lam))
@@ -476,10 +569,10 @@ def flxadd_3d(dtau,g,omega,dtau_ray,dtau_cld,gc,phfc,As,alpha,threeD,layp=-1):
 #       Ap    - planetary albedo, akin to geometric albedo [Nlam]
 #     FpFs    - planet-to-star flux ratio [Nlam]
 #
-def gen_spec(Nlev,Rp,a,As,em,p,t,t0,m,z,grav,Ts,Rs,ray,ray0,rayb,f,fb,
-             mmw0,mmr,ref,nu,alpha,threeD,
+def gen_spec(Nlev,Rp,a,As,brdf,em,p,t,t0,m,z,grav,Ts,Rs,
+             ray,ray0,rayb,f,fb,mb,mmw0,mmr,ref,nu,alpha,rtpars,
              gasid,ncia,ciaid,species_l,species_c,
-             cld,sct,phfc,fc,pt,dpc,g0,w0,tauc,
+             cld,sct,g0,w0,Qc,dtauc0,lamc0,
              src,sigma_interp,cia_interp,lam,pf=-1,tf=-1):
 
   # constants
@@ -488,6 +581,9 @@ def gen_spec(Nlev,Rp,a,As,em,p,t,t0,m,z,grav,Ts,Rs,ray,ray0,rayb,f,fb,
   au   = 1.496e11       # au (m)
   kB   = 1.38064852e-23 # m**2 kg s**-2 K**-1
   Na   = 6.0221408e23   # avogradro's number
+
+  # unpack parameters for direct/3-D radiative transfer
+  threeD,interp_beta,mus,muo,dphi = rtpars
 
   # small optical depth to prevent divide by zero
   small_tau = 1e-10
@@ -516,13 +612,13 @@ def gen_spec(Nlev,Rp,a,As,em,p,t,t0,m,z,grav,Ts,Rs,ray,ray0,rayb,f,fb,
 
   # interpolate line opacities onto p/T grid, cannot be less than zero
   if ( np.any( pf == -1) and np.any( tf == -1) ): # varying p/t case
-    sigma = np.power(10,sigma_interp(np.log10(pm),1/tm))
+    sigma = np.exp(sigma_interp(np.log10(pm),1/tm))
   elif ( np.any( pf != -1) and np.any( tf == -1) ): # fixed p case
-    sigma = np.power(10,sigma_interp(1/tm))
+    sigma = np.exp(sigma_interp(1/tm))
   elif ( np.any( pf == -1) and np.any( tf != -1) ): # fixed t case
-    sigma = np.power(10,sigma_interp(np.log10(pm)))
+    sigma = np.exp(sigma_interp(np.log10(pm)))
   else: # fixed p and t
-    sigma0 = np.power(10,sigma_interp())
+    sigma0 = np.exp(sigma_interp())
     sigma  = np.repeat(sigma0[:,np.newaxis,:], Nlay, axis=1)
 
   izero        = np.where(sigma < 0)
@@ -543,7 +639,7 @@ def gen_spec(Nlev,Rp,a,As,em,p,t,t0,m,z,grav,Ts,Rs,ray,ray0,rayb,f,fb,
   # rayleigh scattering opacities
   if ray:
     if mmr:
-      sigma_ray = rayleigh(lam,ray0/(mmw0/1.e3/Na),fm,fbm,rayb) # m**2/kg
+      sigma_ray = rayleigh(lam,ray0/(mmw0/1.e3/Na),fm,fbm,rayb*mmw0[0]/mb) # m**2/kg
     else:
       sigma_ray = rayleigh(lam,ray0,fm,fbm,rayb)                # m**2/molec
   else:
@@ -591,7 +687,7 @@ def gen_spec(Nlev,Rp,a,As,em,p,t,t0,m,z,grav,Ts,Rs,ray,ray0,rayb,f,fb,
   else:
     dtau     = np.multiply(np.transpose(sigma_tot),dNc)
     dtau_ray = np.multiply(np.transpose(sigma_ray),dNc)
-  g        = np.zeros([Nlam,Nlay]) # note that g=0 for Rayleigh scattering
+  g = np.zeros([Nlam,Nlay]) # note that g=0 for Rayleigh scattering
   if (not ray):
     dtau_ray    = np.zeros([Nlam,Nlay])
     dtau_ray[:] = small_tau
@@ -605,74 +701,62 @@ def gen_spec(Nlev,Rp,a,As,em,p,t,t0,m,z,grav,Ts,Rs,ray,ray0,rayb,f,fb,
   if (src == 'trns' and ref):
     pref    = refract_floor(nu,t,Rs,a,Rp,m,grav)
   
-  # call radiative transfer model
-  if (src == 'diff' or src == 'cmbn'):
-    Ap       = flxadd(dtau,g,omega,As)*2/3 # factor of 2/3 converts to geometric albedo, for Lambert case
-  if (src == 'thrm' or src == 'scnd' or src == 'cmbn'):
-    Flam     = flxadd_em(dtau,g,omega,lam,t,t0,em)
-  if (src == 'trns'):
-    td       = transit_depth(Rp,Rs,z,dtau,p,ref,pref)
-  if (src == 'phas'):
-    dtau_cld = np.zeros([Nlam,Nlay])
-    gc1      = np.zeros([Nlam,Nlay]) # first moment
-    gc2      = np.zeros([Nlam,Nlay]) # second moment
-    gc3      = np.zeros([Nlam,Nlay]) # second moment
-    gc       = gc1,gc2,gc3
-    Ap       = flxadd_3d(dtau,g,omega,dtau_ray,dtau_cld,gc,phfc,As,alpha,threeD)
+  # call radiative transfer model for clearsky case
+  if (not cld):
+    if (src == 'diff' or src == 'cmbn'):
+      Ap       = flxadd(dtau,g,omega,As)*2/3 # factor of 2/3 converts to geometric albedo, for Lambert case
+    if (src == 'thrm' or src == 'scnd' or src == 'cmbn'):
+      Flam     = flxadd_em(dtau,g,omega,lam,t,t0,em)
+    if (src == 'trns'):
+      td       = transit_depth(Rp,Rs,z,dtau,p,ref,pref)
+    if (src == 'phas'):
+      dtau_cld = np.zeros([Nlam,Nlay])
+      gc       = np.zeros([Nlam,Nlay]) # first moment, asymmetry parameter for cloud
+      Ap       = flxadd_3d(dtau,g,omega,dtau_ray,dtau_cld,gc,As,brdf,alpha,threeD,interp_beta)
+    if (src == 'drct'):
+      dtau_cld = np.zeros([Nlam,Nlay])
+      gc       = np.zeros([Nlam,Nlay]) # first moment, asymmetry parameter for cloud
+      cosphi   = np.cos(dphi*np.pi/180.)
+      Ap       = flxadd_dir(dtau,g,omega,dtau_ray,dtau_cld,gc,As,brdf,mus,muo,cosphi,interp_beta)
 
-  # if doing clouds
-  if cld:
-    # unpack first, second and third moments of phase function
-    g1,g2,g3       = g0
+  # otherwise we are doing a cloudy calculation
+  else:
+
+    # store gas opacities from cloud-free case
+    dtaug      = np.copy(dtau)
 
     # cloudy optical properties
-    dtaug          = np.copy(dtau)
-    dtau_cld       = np.zeros([Nlam,Nlay])
-    ip             = np.argwhere( (p < pt+dpc) & (p >= pt) )
-    #
-    # logic for cloud uniformly distributed in pressure
-    dtau_cld[:,ip[np.where(ip < Nlay)]] = dp[ip[np.where(ip < Nlay)]]/dpc
-    # rough logic for exponentially-distributed cloud
-#    logs           = np.logspace(np.log10(1.e-3*max(tauc)),np.log10(max(tauc)),len(ip))
-#    logs           = logs/np.sum(logs)
-#    dtau_cld[:,ip[:,0]] = logs
-    #
-    dtau_cld       = np.multiply(dtau_cld,np.repeat(tauc[:,np.newaxis], Nlay, axis=1))
-    wc             = np.transpose(np.repeat(w0[np.newaxis,:], Nlay, axis=0))
-    gc1            = np.transpose(np.repeat(g1[np.newaxis,:], Nlay, axis=0)) # first moment
-    gc2            = np.transpose(np.repeat(g2[np.newaxis,:], Nlay, axis=0)) # second moment
-    gc3            = np.transpose(np.repeat(g3[np.newaxis,:], Nlay, axis=0)) # second moment
-    dtau_cld_s     = np.multiply(wc,dtau_cld)
-    omega          = np.divide(dtau_ray + dtau_cld_s,dtau + dtau_cld)
-    g              = np.divide(np.multiply(gc1,dtau_cld_s),dtau_ray + dtau_cld_s)
-    dtau           = dtaug + dtau_cld
-    gc             = gc1,gc2,gc3
+    q_interp   = interpolate.interp1d(lam,Qc,assume_sorted=True,fill_value="extrapolate")
+    dtau_cld   = np.outer(Qc/q_interp(lamc0),dtauc0) # [Nlam x Nlay]
+    wc         = np.transpose(np.repeat(w0[np.newaxis,:], Nlay, axis=0))
+    gc         = np.transpose(np.repeat(g0[np.newaxis,:], Nlay, axis=0)) # first moment, asymmetry param
+    dtau_cld_s = np.multiply(wc,dtau_cld)
+    omega      = np.divide(dtau_ray + dtau_cld_s,dtau + dtau_cld)
+    g          = np.divide(np.multiply(gc,dtau_cld_s),dtau_ray + dtau_cld_s)
+    dtau       = dtaug + dtau_cld
 
     # transit forward scattering correction (robinson et al. 2017)
     if (src == 'trns' and sct):
       f       = np.zeros([Nlam,Nlay])
-      ifor    = np.where(gc1 >= 1 - 0.1*(1-np.cos(Rs*Rsun/a/au)))
-      f[ifor] = np.multiply(np.divide((1 - np.power(gc1[ifor],2)),2*gc1[ifor]),np.power(1-gc1[ifor],-1)-np.power(1+np.power(gc1[ifor],2)-2*gc1[ifor]*np.cos(Rs*Rsun/a/au),-0.5))
+      ifor    = np.where(gc >= 1 - 0.1*(1-np.cos(Rs*Rsun/a/au)))
+      f[ifor] = np.multiply(np.divide((1 - np.power(gc[ifor],2)),2*gc[ifor]),np.power(1-gc[ifor],-1)-np.power(1+np.power(gc[ifor],2)-2*gc[ifor]*np.cos(Rs*Rsun/a/au),-0.5))
       dtau[ifor] = np.multiply(1-np.multiply(f[ifor],wc[ifor]),dtau_cld[ifor]) + dtaug[ifor]
 
     # call radiative transfer model
     if (src == 'diff' or src == 'cmbn'):
-      Apc    = flxadd(dtau,g,omega,As)*2/3 # factor of 2/3 converts to geometric albedo, for Lambert case
+      Ap    = flxadd(dtau,g,omega,As)*2/3 # factor of 2/3 converts to geometric albedo, for Lambert case
     if (src == 'thrm' or src == 'scnd' or src == 'cmbn'):
-      Flamc  = flxadd_em(dtau,g,omega,lam,t,t0,em)
+      Flam  = flxadd_em(dtau,g,omega,lam,t,t0,em)
     if (src == 'trns'):
       td      = transit_depth(Rp,Rs,z,dtau,p,ref,pref)
     if (src == 'phas'):
-      Apc     = flxadd_3d(dtau,g,omega,dtau_ray,dtau_cld,gc,phfc,As,alpha,threeD)
-
-    # weighted albedo or flux
-    if (src == 'diff' or src == 'cmbn' or src == 'phas'):
-      Ap   = (1-fc)*Ap + fc*Apc
-    if (src == 'thrm' or src == 'scnd' or src == 'cmbn'):
-      Flam = (1-fc)*Flam + fc*Flamc
+      Ap     = flxadd_3d(dtau,g,omega,dtau_ray,dtau_cld,gc,As,brdf,alpha,threeD,interp_beta)
+    if (src == 'drct'):
+      cosphi   = np.cos(dphi*np.pi/180.)
+      Ap      = flxadd_dir(dtau,g,omega,dtau_ray,dtau_cld,gc,As,brdf,mus,muo,cosphi,interp_beta)
 
   # planet-to-star flux ratio, brightness temp, or effective transit altitude
-  if (src == 'diff' or src == 'phas'):
+  if (src == 'diff' or src == 'phas' or src == 'drct'):
     FpFs = Ap*(Rp*Re/a/au)**2
   if (src == 'thrm' or src == 'scnd'):
     Tbrt = Tbright(lam,Flam)
@@ -684,7 +768,7 @@ def gen_spec(Nlev,Rp,a,As,em,p,t,t0,m,z,grav,Ts,Rs,ray,ray0,rayb,f,fb,
     zeff = Rs*Rsun*td**0.5 - Rp*Re
 
   # return quantities
-  if (src == 'diff' or src == 'phas'):
+  if (src == 'diff' or src == 'phas' or src == 'drct'):
     ret = Ap,FpFs
   if (src == 'thrm'):
     ret = Tbrt,Flam
@@ -769,6 +853,10 @@ def inputs(filename_scr):
         fnn  = vv
       elif (vn.lower() == 'dirout' ):
         dirout  = vv
+      elif (vn.lower() == 'datdir' ):
+        datdir  = vv
+      elif (vn.lower() == 'opcs' ):
+        opcs  = vv
       elif (vn.lower() == 'fnatm' ):
         fnatm = vv
       elif (vn.lower() == 'fntmp' ):
@@ -787,14 +875,25 @@ def inputs(filename_scr):
         psclr = float(vv)
       elif (vn.lower() == 'psclt'):
         psclt = float(vv)
-      elif (vn.lower() == 'imix'):
-        imix = int(vv)
+      elif (vn.lower() == 'mmr'):
+        mmr  = False
+        if (vv == 'True'):
+          mmr   = True
       elif (vn.lower() == 'pmin'):
         pmin = float(vv)
       elif (vn.lower() == 'pmax'):
         pmax = float(vv)
-      elif (vn.lower() == 't0'):
-        t0   = float(vv)
+      elif (vn.lower() == 'tpars'):
+        vv = vv.partition(',')
+        if (len(vv[2]) > 0):
+          tpars = float(vv[0])
+          while (len(vv[2]) > 0):
+            vv = vv[2].partition(',')
+            tpars = tpars,float(vv[0])
+          tpars = list(collapse(tpars))
+        else:
+          tpars    = np.zeros(1)
+          if (vv[0] != ''): tpars[:] = float(vv[0])
       elif (vn.lower() == 'rp'):
         Rp   = float(vv)
       elif (vn.lower() == 'mp'):
@@ -805,30 +904,56 @@ def inputs(filename_scr):
         gf   = True
       elif (vn.lower() == 'a'):
         a    = float(vv)
-      elif (vn.lower() == 'as'):
-        As   = float(vv)
+      elif (vn.lower() == 'apars'):
+        vv = vv.partition(',')
+        if (len(vv[2]) > 0):
+          Apars = float(vv[0])
+          while (len(vv[2]) > 0):
+            vv = vv[2].partition(',')
+            Apars = Apars,float(vv[0])
+          Apars = list(collapse(Apars))
+        else:
+          Apars    = np.zeros(1)
+          if (vv[0] != ''): Apars[:] = float(vv[0])
       elif (vn.lower() == 'em'):
         em   = float(vv)
-      elif (vn.lower() == 'phfc'):
-        phfc = int(vv)
-      elif (vn.lower() == 'w'):
-        w   = float(vv)
-      elif (vn.lower() == 'g1'):
-        g1   = float(vv)
-      elif (vn.lower() == 'g2'):
-        g2   = float(vv)
-      elif (vn.lower() == 'g3'):
-        g3   = float(vv)
-      elif (vn.lower() == 'pt'):
-        pt   = float(vv)
-      elif (vn.lower() == 'dpc'):
-        dpc  = float(vv)
-      elif (vn.lower() == 'tauc0'):
-        tauc0 = float(vv)
+      elif (vn.lower() == 'ncld'):
+        Ncld = int(vv)
+      elif (vn.lower() == 'opars'):
+        vv = vv.partition(',')
+        if (len(vv[2]) > 0):
+          opars = float(vv[0])
+          while (len(vv[2]) > 0):
+            vv = vv[2].partition(',')
+            opars = opars,float(vv[0])
+          opars = list(collapse(opars))
+        else:
+          opars    = np.zeros(1)
+          if (vv[0] != ''): opars[:] = float(vv[0])
+      elif (vn.lower() == 'cpars'):
+        vv = vv.partition(',')
+        if (len(vv[2]) > 0):
+          cpars = float(vv[0])
+          while (len(vv[2]) > 0):
+            vv = vv[2].partition(',')
+            cpars = cpars,float(vv[0])
+          cpars = list(collapse(cpars))
+        else:
+          cpars    = np.zeros(1)
+          if (vv[0] != ''): cpars[:] = float(vv[0])
+      elif (vn.lower() == 'fpars'):
+        vv = vv.partition(',')
+        if (len(vv[2]) > 0):
+          fpars = float(vv[0])
+          while (len(vv[2]) > 0):
+            vv = vv[2].partition(',')
+            fpars = fpars,float(vv[0])
+          fpars = list(collapse(fpars))
+        else:
+          fpars    = np.zeros(1)
+          if (vv[0] != ''): fpars[:] = float(vv[0])
       elif (vn.lower() == 'lamc0'):
         lamc0 = float(vv)
-      elif (vn.lower() == 'fc'):
-        fc   = float(vv)
       elif (vn.lower() == 'pf'):
         pf   = float(vv)
       elif (vn.lower() == 'tf'):
@@ -843,8 +968,6 @@ def inputs(filename_scr):
         else:
           smpl    = np.zeros(1)
           smpl[:] = float(vv[0])
-      elif (vn.lower() == 'opdir' ):
-        opdir  = vv
       elif (vn.lower() == 'snr0'):
         vv = vv.partition(',')        
         if (len(vv[2]) > 0):
@@ -865,6 +988,17 @@ def inputs(filename_scr):
         else:
           lam0    = np.zeros(1)
           lam0[:] = float(vv[0])
+      elif (vn.lower() == 'npars'):
+        vv = vv.partition(',')
+        if (len(vv[2]) > 0):
+          npars = float(vv[0])
+          while (len(vv[2]) > 0):
+            vv = vv[2].partition(',')
+            npars = npars,float(vv[0])
+          npars = list(collapse(npars))
+        else:
+          npars    = np.zeros(1)
+          if (vv[0] != ''): npars[:] = float(vv[0])
       elif (vn.lower() == 'ts'):
         Ts   = float(vv)
       elif (vn.lower() == 'rs'):
@@ -877,12 +1011,24 @@ def inputs(filename_scr):
         alpha   = float(vv)
       elif (vn.lower() == 'ntg'):
         ntg = int(vv)
+      elif (vn.lower() == 'mus'):
+        mus   = float(vv)
+      elif (vn.lower() == 'muo'):
+        muo   = float(vv)
+      elif (vn.lower() == 'dphi'):
+        dphi   = float(vv)
       elif (vn.lower() == 'bg'):
         bg = vv.strip()
+      elif (vn.lower() == 'frlr'):
+        fRlr = vv.strip()
       elif (vn.lower() == 'ray'):
         ray  = True
         if (vv == 'False'):
           ray   = False
+      elif (vn.lower() == 'cvmr'):
+        cvmr  = True
+        if (vv == 'False'):
+          cvmr   = False
       elif (vn.lower() == 'cld'):
         cld  = True
         if (vv == 'False'):
@@ -907,10 +1053,16 @@ def inputs(filename_scr):
         rnd = True
         if (vv == 'False'):
           rnd   = False
+      elif (vn.lower() == 'randlr'):
+        randlr  = True
+        if (vv == 'False'):
+          randlr   = False
       elif (vn.lower() == 'ntype'):
         ntype = vv.strip()
       elif (vn.lower() == 'src'):
         src = vv.strip()
+      elif (vn.lower() == 'rcmp'):
+        rcmp = vv.strip()
       elif (vn.lower() == 'lams'):
         vv = vv.partition(',')
         if (len(vv[2]) > 0):
@@ -949,8 +1101,11 @@ def inputs(filename_scr):
             vv = vv[2].partition(',')
             f0 = np.concatenate((f0,[float(vv[0])]))
         else:
-          f0     = np.zeros(1)
-          f0[:]  = float(vv[0])
+          if (vv[0] == ''):
+            f0 = []
+          else:
+            f0     = np.zeros(1)
+            f0[:]  = float(vv[0])
       elif (vn.lower() == 'colr'):
         vv = vv.partition(',')
         if (len(vv[2]) > 0):
@@ -1011,14 +1166,6 @@ def inputs(filename_scr):
         rdtmp  = True
         if (vv == 'False'):
           rdtmp   = False
-      elif (vn.lower() == 'mmr'):
-        mmr  = False
-        if (vv == 'True'):
-          mmr   = True
-      elif (vn.lower() == 'clr'):
-        clr  = False
-        if (vv == 'True'):
-          clr   = True
       elif (vn.lower() == 'fmin'):
         fmin   = float(vv)
       elif (vn.lower() == 'nwalkers'):
@@ -1037,6 +1184,14 @@ def inputs(filename_scr):
         progress  = True
         if (vv == 'False'):
           progress   = False
+      elif (vn.lower() == 'chkpnt'):
+        chkpnt  = True
+        if (vv == 'False'):
+          chkpnt   = False
+      elif (vn.lower() == 'ncheck'):
+        ncheck = int(vv)
+      elif (vn.lower() == 'nsamps'):
+        nsamps = int(vv)
 
   # set pf to -1 if user does not want iso-pressure opacities
   if (not fixp):
@@ -1078,14 +1233,14 @@ def inputs(filename_scr):
       quit()
 
   # complete directory path if '/' is omitted
-  if (len(opdir) > 0 and opdir[-1] != '/'):
-    opdir = opdir + '/'
-  if (len(opdir) == 0):
-    opdir = './hires_opacities/'
+  if (len(datdir) > 0 and datdir[-1] != '/'):
+    datdir = datdir + '/'
+  if (len(datdir) == 0):
+    datdir = './input_data/'
 
   # check if opacities directory exists
-  if (not os.path.isdir(opdir)):
-    print("rfast warning | major | opacities directory does not exist")
+  if (not os.path.isdir(datdir)):
+    print("rfast warning | major | input data directory does not exist")
     quit()
 
   # check if output directory exist; create if it does not
@@ -1119,29 +1274,31 @@ def inputs(filename_scr):
     print("rfast warning | major | cannot independently set planet mass and gravity in inputs")
     quit()
 
-  # cloud base cannot be below bottom of atmosphere
-  if (pt+dpc > pmax):
-    print("rfast warning | major | cloud base below bottom of atmosphere")
-    quit()
-
   # transit radius pressure cannot be larger than max pressure
   if (p10 > pmax):
     print("rfast warning | major | transit radius pressure below bottom of atmosphere")
     quit()
 
-  return fnr,fnn,fns,dirout,Nlev,pmin,pmax,bg,\
-         species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,imix,\
-         t0,rdtmp,fntmp,skptmp,colt,colpt,psclt,\
+  # warning that clrs should always be converted back to vmrs
+  if ( (rcmp == 'clr') and not cvmr ):
+    print("rfast warning | minor | center-log ratios should be converted to vmr for analysis")
+    cvmr = True
+
+  return fnr,fnn,fns,dirout,datdir,opcs,Nlev,pmin,pmax,bg,\
+         species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,mmr,\
+         tpars,rdtmp,fntmp,skptmp,colt,colpt,psclt,\
          species_l,species_c,\
-         lams,laml,res,regrid,smpl,opdir,\
-         Rp,Mp,gp,a,As,em,\
-         grey,phfc,w,g1,g2,g3,pt,dpc,tauc0,lamc0,fc,\
-         ray,cld,ref,sct,fixp,pf,fixt,tf,p10,fp10,\
+         lams,laml,res,regrid,smpl,\
+         Rp,Mp,gp,a,Apars,em,\
+         cld,Ncld,opars,cpars,fpars,lamc0,\
+         ray,ref,sct,fixp,pf,fixt,tf,p10,fp10,\
          src,\
-         alpha,ntg,\
+         alpha,ntg,mus,muo,dphi,\
          Ts,Rs,\
-         ntype,snr0,lam0,rnd,\
-         clr,fmin,mmr,nwalkers,nstep,nburn,thin,restart,progress
+         ntype,snr0,lam0,npars,rnd,\
+         rcmp,cvmr,fmin,\
+         nwalkers,nstep,nburn,thin,restart,progress,chkpnt,ncheck,nsamps,\
+         randlr,fRlr
 #
 #
 # initializes opacities and convolution kernels
@@ -1154,7 +1311,8 @@ def inputs(filename_scr):
 #     mode    - optional, indicates photometry vs. spectroscopy
 #  species_l  - list of line absorbers to include
 #  species_c  - list of cia absorbers to include
-#    opdir    - directory where hi-res opacities are located (string)
+#   datdir    - directory where rfast data inputs are located (string)
+#    opcs     - filename suffix for line absorption opacity files (string)
 #     pf      - pressure for iso-pressure case (Pa)
 #     tf      - temperature for iso-temperature case (K)
 #
@@ -1164,18 +1322,18 @@ def inputs(filename_scr):
 #    sigma_cia- cia coefficient interpolation function (m**-1 m**-6)
 #    kern     - convolution kernel
 #
-def init(lam_lr,dlam_lr,lam_hr,species_l,species_c,opdir,pf,tf,mode=-1):
+def init(lam_lr,dlam_lr,lam_hr,dlam_hr,species_l,species_c,datdir,opcs,pf,tf,mode=-1):
 
   # gaussian kernel for later degrading
-  kern = kernel(lam_lr,lam_hr,Dx = dlam_lr,mode = mode)
+  kern = kernel(lam_lr,lam_hr,Dx = dlam_lr,Dx_hr = dlam_hr,mode = mode)
 
   # read in line absorbers
-  press,temp,sigma = opacities_read(species_l,lam_hr,opdir)
+  press,temp,sigma = opacities_read(species_l,lam_hr,datdir,opcs)
 
   # setup up opacities interpolation routine
   x  = np.log10(press)
   y  = 1/temp
-  z  = np.log10(sigma)
+  z  = np.log(sigma)
 
   # gradients in log-pressure, inverse temperature
   gradx = np.gradient(z,x,axis=1)
@@ -1211,46 +1369,47 @@ def init(lam_lr,dlam_lr,lam_hr,species_l,species_c,opdir,pf,tf,mode=-1):
     if ( np.any( pf != -1) and np.any( tf == -1) ): # fixed p case
       p0    = np.zeros(len(temp))
       p0[:] = pf
-      sigma = np.power(10,sigma_interp_2D(np.log10(p0),1/temp))
-      sigma_interp_1D = interpolate.interp1d(1/temp,np.log10(sigma),axis=1,fill_value="extrapolate")
+      sigma = np.exp(sigma_interp_2D(np.log10(p0),1/temp))
+      sigma_interp_1D = interpolate.interp1d(1/temp,np.log(sigma),axis=1,fill_value="extrapolate")
       sigma_interp = sigma_interp_1D
     elif ( np.any( pf == -1) and np.any( tf != -1) ): # fixed t case
       t0    = np.zeros(len(press))
       t0[:] = tf
-      sigma = np.power(10,sigma_interp_2D(np.log10(press),1/t0))
-      sigma_interp_1D = interpolate.interp1d(np.log10(press),np.log10(sigma),axis=1,fill_value="extrapolate")
+      sigma = np.exp(sigma_interp_2D(np.log10(press),1/t0))
+      sigma_interp_1D = interpolate.interp1d(np.log10(press),np.log(sigma),axis=1,fill_value="extrapolate")
       sigma_interp = sigma_interp_1D
     else: # fixed p and t case
       p0     = np.zeros(len(temp))
       p0[:]  = pf
-      sigma  = np.power(10,sigma_interp_2D(np.log10(p0),1/temp))
-      sigma_interp_1D = interpolate.interp1d(1/temp,np.log10(sigma),axis=1,fill_value="extrapolate")
-      sigma0 = np.power(10,sigma_interp_1D(1/tf))
+      sigma  = np.exp(sigma_interp_2D(np.log10(p0),1/temp))
+      sigma_interp_1D = interpolate.interp1d(1/temp,np.log(sigma),axis=1,fill_value="extrapolate")
+      sigma0 = np.exp(sigma_interp_1D(1/tf))
       def sigma_interp_0D():
-        return np.log10(sigma0)
+        return np.log(sigma0)
       sigma_interp = sigma_interp_0D
   else: # general variable p and t case
     sigma_interp = sigma_interp_2D
 
   # read in and down-sample collision-induced absorbers
-  tempcia,kcia,ncia,ciaid = cia_read(species_c,lam_hr,opdir)
+  tempcia,kcia,ncia,ciaid = cia_read(species_c,lam_hr,datdir)
   cia_interp              = interpolate.interp1d(1/tempcia,kcia,axis=1,fill_value="extrapolate")
 
   return sigma_interp,cia_interp,ncia,ciaid,kern
 #
 #
-# initialize quantities for disk integration
+# initialize quantities for direct and/or 3-D radiative transfer
 #
 # inputs:
 #
 #       src   - model type flag
 #       ntg   - number of Tchebyshev and Gauss integration points
+#    datdir   - directory of rfast data inputs
 #
 # outputs:
 #
 #    threeD   - if src is phas -> Gauss and Tchebyshev points and weights
 #
-def init_3d(src,ntg):
+def init_rt(src,ntg,datdir):
 
   threeD = -1
 
@@ -1269,7 +1428,25 @@ def init_3d(src,ntg):
 
     threeD = thetaG,thetaT,wG,wT
 
-  return threeD
+  # if doing 3-D or direct beam
+  interp_beta = -1
+  if (src == 'phas' or src == 'drct'):
+
+    # open h5 file for reading
+    hf = h5py.File(datdir+'aer/'+'hg_backscat_func.h5','r')
+
+    # get g, mu, beta for backscatter function grid
+    g    = hf.get('g')[:]
+    mu   = hf.get('mu')[:]
+    beta = hf.get('beta')[:]
+
+    # close h5 file
+    hf.close()
+
+    # interpolation function
+    interp_beta = RegularGridInterpolator((g,mu),beta)
+
+  return threeD,interp_beta
 #
 #
 # set weights (kernel) for spectral convolution
@@ -1297,12 +1474,24 @@ def init_3d(src,ntg):
 #   designed to pair with kernel_convol function.  heavily modified 
 #   and sped-up from a version originated by Mike Line.
 #
-def kernel(x,x_hr,Dx = -1,mode = -1):
+def kernel(x,x_hr,Dx = -1,Dx_hr = -1,mode = -1):
 
   # number of points in lo-res grid
   Nx= len(x)
+  
+  # compute hi-res widths if not provided
+  if ( np.any( Dx == -1) ):
+    xm_hr = 0.5*(x_hr[1:] + x_hr[:-1])
+    dx_hr = np.zeros(len(x_hr))
+    dx_hr[1:-1] = xm_hr[1:] - xm_hr[:-1]
+    res_interp  = interpolate.interp1d(x_hr[1:-1],x_hr[1:-1]/dx_hr[1:-1],fill_value="extrapolate")
+    dx_hr[0]  = x_hr[0]/res_interp(x_hr[0])
+    dx_hr[-1] = x_hr[-1]/res_interp(x_hr[-1])
+  else:
+    dx_hr    = np.zeros(len(x_hr))
+    dx_hr[:] = Dx_hr
 
-  # compute widths if not provided
+  # compute lo-res widths if not provided
   if ( np.any( Dx == -1) ):
     dx  = np.zeros(Nx)
     xm  = 0.5*(x[1:] + x[:-1])
@@ -1329,7 +1518,7 @@ def kernel(x,x_hr,Dx = -1,mode = -1):
       sigma=dx[i]/fac
 
       # kernel
-      kern[i,:]=np.exp(-(x_hr[:]-x[i])**2/(2*sigma**2))
+      kern[i,:]=np.exp(-(x_hr[:]-x[i])**2/(2*sigma**2))*dx_hr[:]
       kern[i,:]=kern[i,:]/np.sum(kern[i,:])
 
   # case where mode is specified
@@ -1340,7 +1529,7 @@ def kernel(x,x_hr,Dx = -1,mode = -1):
         sigma=dx[i]/fac
 
         # kernel
-        kern[i,:] = np.exp(-(x_hr[:]-x[i])**2/(2*sigma**2))
+        kern[i,:] = np.exp(-(x_hr[:]-x[i])**2/(2*sigma**2))*dx_hr[:]
         sumk      = np.sum(kern[i,:])
         if (sumk != 0):
           kern[i,:] = kern[i,:]/np.sum(kern[i,:])
@@ -1770,65 +1959,136 @@ def pray(cosTh):
 def pHG(g,cosTh):
   id      = np.copy(g)
   id[:]   = 1.
-  return np.divide((id-np.multiply(g,g)),np.power(id+np.multiply(g,g)-2*cosTh*g,1.5))
+  fac     = id+np.multiply(g,g)-2*cosTh*g
+  return np.divide((id-np.multiply(g,g)),fac*np.sqrt(fac))
 #
 #
-# henyey-greenstein phase function integrated from y to +1
-#
-# inputs:
-#
-#         g   - asymmetry parameter
-#     cosTh   - cosine of scattering angle
-#
-# outputs:
-#
-#     integral of HG phase function from cosTh to +1
-#
-def pHG_int(g,cosTh):
-  id      = np.copy(g)
-  id[:]   = 1.
-  soln    = np.copy(g)
-  soln[:] = 0.
-  iz = np.where(g == 0)
-  if iz[0].size !=0:
-    soln[iz] = 1-cosTh
-  iz = np.where(g != 0)
-  if iz[0].size !=0:
-    soln[iz] = np.divide((id[iz]-np.multiply(g[iz],g[iz])),np.multiply(g[iz],np.power(id[iz]+np.multiply(g[iz],g[iz])-2*g[iz],0.5)))
-    soln[iz] = soln[iz] - np.divide((id[iz]-np.multiply(g[iz],g[iz])),np.multiply(g[iz],np.power(id[iz]+np.multiply(g[iz],g[iz])-2*cosTh*g[iz],0.5)))  
-  return soln
-#
-#
-# three-moment expansion of HG phase function (normalized so that integral from -1 to 1 is 2)
+# function for reading ascii-formatted, space-separated data
 #
 # inputs:
 #
-#         g   - asymmetry parameter
-#     cosTh   - cosine of scattering angle
+#       fn    - filename
+#       lskp  - header lines to skp
 #
 # outputs:
 #
-#     phase function at cosTh
+#       dat   - matrix of read-in data
 #
-def pHG3(g,cosTh):
-  id      = np.copy(g)
-  id[:,:] = 1.
-  return id + 3*g*cosTh + 5/2*np.multiply(g,g)*(3*cosTh**2 - 1)
+def readdat(fn,lskp):
+
+  f      = open(fn, 'r')
+  lcount = 0
+  for line in f: # count number of input data lines
+    if (lcount == lskp+1):
+      line = line.strip()
+      columns = line.split()
+      ndat = len(columns)     # number of input columns
+    lcount += 1               # counts number of lines
+  f.seek(0)                   # rewind file
+  dat    = np.zeros([lcount-lskp,ndat]) # for storing data
+  for i in range(lskp):       # read header
+    hdr = f.readline()
+  il = 0
+  for line in f:
+    line = line.strip()
+    columns = line.split()
+    for i in range(ndat):
+      dat[il,i] = float(columns[i])
+    il += 1
+  f.close()
+
+  return dat
 #
-#
-# three-moment expansion of HG phase function integrated from y to +1
+# implementation of fresnel reflection model
+#  fortran author: d. crisp; python author: e. cornish
 #
 # inputs:
 #
-#         g   - asymmetry parameter
-#     cosTh   - cosine of scattering angle
+#          nr   - real indix of refraction
+#          ni   - imaginary index of refraction
+#      coschi   - cosine of incidence angle (?)
+#      sinchi   - sine of incidence angle (?)
 #
 # outputs:
 #
-#     integral of three-moment HG phase function from cosTh to +1
+#          R1   - intensity reflectivity in upolarized light
 #
-def pHG3_int(g,cosTh):
-  id      = np.copy(g)
-  id[:]   = 1.
-  soln = -0.5*(cosTh-1)*(5*np.multiply(g,g)*cosTh*(cosTh+1) + 3*g*(cosTh+1) + 2*id)
-  return soln
+def fresnel(nr,ni,coschi,sinchi):
+    # absolute value for a1 to get v=0 when ni=0
+    a1=abs(nr*nr-ni*ni-sinchi*sinchi)
+    a2=np.sqrt((nr*nr-ni*ni-sinchi*sinchi)**2+4*nr*nr*ni*ni)
+    u=np.sqrt(0.5*(a1+a2))
+    v=np.sqrt(0.5*(-a1+a2))
+    Rr2=((coschi-u)**2+v*v)/((coschi+u)**2+v*v)
+    b1=(nr*nr-ni*ni)*coschi
+    b2=2*nr*ni*coschi
+    Rl2=((b1-u)**2+(b2+v)**2)/((b1+u)**2+(b2-v)**2)
+    R1=(Rr2+Rl2)/2.
+    return R1
+#
+# implementation of cox-munk glint model
+#  fortran author: d. crisp; python author: e. cornish
+#
+# inputs:
+#
+#        wspd   - wind speed (m/s)
+#          nr   - real indix of refraction
+#          ni   - imaginary index of refraction
+#         azw   - solar vs. wind direction azimuth angle difference (deg)
+#          ts   - solar zenith angle (deg)
+#          tv   - observer zenith angle (deg)
+#          fi   - solar-observer azimuth angle difference (deg)
+#
+# outputs:
+#
+#         rog   - intensity reflectance from brdf
+#
+def sunglint(wspd,nr,ni,azw,ts,tv,fi):
+  fac=np.pi/180
+  phw=azw*fac
+  cs=np.cos(ts*fac)
+  cv=np.cos(tv*fac)
+  ss=np.sin(ts*fac)
+  sv=np.sin(tv*fac)
+  phi=fi*fac
+  Zx=-sv*np.sin(phi)/(cs+cv)
+  Zy=(ss+sv*np.cos(phi))/(cs+cv)
+  tantilt=np.sqrt(Zx*Zx+Zy*Zy)
+  tilt=np.arctan(tantilt)
+
+  # anisotropic gaussian distribution
+  sigmaC=0.003+0.00192*wspd
+  sigmaU=0.00316*wspd
+  C21=0.01-0.0086*wspd
+  C03=0.04-0.033*wspd
+  C40=0.40
+  C22=0.12
+  C04=0.23
+  xe=(np.cos(phw)*Zx+np.sin(phw)*Zy)/np.sqrt(sigmaC)
+  xn=(-np.sin(phw)*Zx+np.cos(phw)*Zy)/np.sqrt(sigmaU)
+  xe2=xe*xe
+  xn2=xn*xn
+  coef=1-C21/2*(xe2-1)*xn-C03/6*(xn2-3)*xn
+  coef=coef+C40/24.0*(xe2*xe2-6*xe2+3)
+  coef=coef+C04/24.0*(xn2*xn2-6*xn2+3)
+  coef=coef+C22/4.0*(xe2-1)*(xn2-1)
+  proba=coef/2.0/np.pi/np.sqrt(sigmaU)/np.sqrt(sigmaC)* np.exp(-(xe2+xn2)/2.0)
+
+  # compute fresnel's coefficient R1
+  cos2chi=cv*cs+sv*ss*np.cos(phi)
+  if (cos2chi > 1.0):
+    cos2chi=0.99999999999
+  if (cos2chi < -1.0):
+    cos2chi=-0.99999999999
+  coschi=np.sqrt(0.50*(1.0+cos2chi))
+  sinchi=np.sqrt(0.50*(1.0-cos2chi))
+  R1 = fresnel(nr,ni,coschi,sinchi)
+
+  # compute reflectance of the sun glint
+  denom = cs*cv*(np.cos(tilt)**4)
+  rog = 0.0
+  if denom != 0.0: 
+    rog=0.25*np.pi*R1*proba/denom
+  rog = np.where(rog<0,0,rog) # remove < 0 values
+
+  return rog

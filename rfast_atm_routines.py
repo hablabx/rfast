@@ -2,30 +2,30 @@ import numpy             as     np
 import math
 import time
 from   scipy.interpolate import interp1d
+from   rfast_routines    import readdat  
 #
 # set up hard-coded gas parameters
 #
 # inputs:
 #
-#       bg   - background gas identifier ('ar','ch4','co2','h2','he','n2','o2')
+#       bg   - background gas identifier (e.g., 'ar')
 #
 def set_gas_info(bg):
 
-  # number of absorbing or scattering gases
-  Ngas  = 11 # Ar, CH4, CO2, H2, H2O, He, N2, O2, O3
-
-  # gas names
-  gasid = ['ar','ch4','co2','h2','h2o','he','n2','o2','o3','n2o','co']
-
-  # in gasid order:
+  # radiatively active gas info:
+  #   name
   #   molar weight (g/mole)
   #   cross section (m**2/molecule) at 0.4579 um for
   #   STP refractivity
   #   note: zero is used as placeholder in ray0 and nu0 for gases that will "always" be trace
   #   note: see sneep & ubacks 2005, jqsrt 92:293--310
-  mmw0  =  np.float32([  39.948,    16.04,    44.01, 2.0159,   18.015,  4.0026,   28.013,  31.999, 48.000,   44.013,   28.01])
-  ray0  =  np.float32([8.29e-31,2.035e-30,2.454e-30,2.16e-31,8.93e-31,1.28e-32,10.38e-31,8.39e-31, 0.0000,2.903e-30,11.3e-31])
-  nu0   =  np.float32([0.000281,0.000444, 0.000449, 0.000132,0.000261,0.000035, 0.000298,0.000271, 0.0000, 0.000483,0.000325])
+  gasid =             [    'ar',    'ch4',    'co2',    'h2',   'h2o',    'he',     'n2',    'o2',   'o3',    'n2o',    'co',   'so2',   'nh3', 'c2h2', 'c2h4', 'c2h6',  'hcn','ch3cl']
+  mmw0  =  np.float32([  39.948,    16.04,    44.01,  2.0159,  18.015,  4.0026,   28.013,  31.999,   48.000,   44.013,   28.01,  64.066,  17.031, 26.038,  28.05,  30.07,  27.03,  50.49])
+  ray0  =  np.float32([8.29e-31,2.035e-30,2.454e-30,2.16e-31,8.93e-31,1.28e-32,10.38e-31,8.39e-31, 2.82e-30,2.903e-30,11.3e-31,  0.0000,  0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000])
+  nu0   =  np.float32([0.000281, 0.000444, 0.000449,0.000132,0.000261,0.000035, 0.000298,0.000271,   0.0000, 0.000483,0.000325,0.000686,0.000376, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000])
+
+  # number of available radiatively active gases 2.815808720e-26
+  Ngas  = len(gasid)
 
   # set background gas parameters, noting that rayb is relative to argon
   ib    = gasid.index(bg.lower())
@@ -42,7 +42,7 @@ def set_gas_info(bg):
 #      Nlev   - number of atmospheric levels
 #      pmin   - top of atmosphere pressure (Pa)
 #      pmax   - bottom of atmosphere pressure (Pa)
-#        t0   - temperature for isothermal profile (K)
+#      tpars  - parameters for user-defined thermal structure model
 #     rdtmp   - if true, read gas mixing ratios from file
 #     fntmp   - filename for thermal structure
 #    skptmp   - lines to skip for header in fntmp
@@ -65,7 +65,6 @@ def set_gas_info(bg):
 #       dpc   - cloud thickness (dpc)
 #     tauc0   - cloud optical depth at user-specified wavelength
 #       ref   - flag to indicate if refraction is included
-#         t   - temperature profile (K)
 #        mb   - background gas mean molar weight (g/mole)
 #        Mp   - planetary mass (Mearth)
 #        Rp   - planetary radius (Rearth)
@@ -87,34 +86,20 @@ def set_gas_info(bg):
 #       nu0   - atmospheric refractivity at STP (float)
 #
 def setup_atm(Nlev,Ngas,gasid,mmw0,pmin,pmax,
-              t0,rdtmp,fntmp,skptmp,colt,colpt,psclt,
+              tpars,rdtmp,fntmp,skptmp,colt,colpt,psclt,
               species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,
-              mmr,mb,Mp,Rp,cld,pt,dpc,tauc0,p10,fp10,src,ref,nu0,gp=-1):
+              mmr,mb,Mp,Rp,p10,fp10,src,ref,nu0,gp=-1):
 
-  # small mixing ratio for non-active gases
-  rsmall = 1e-10
+  # small mixing ratio for non-active gases (disabled 07.2025)
+  rsmall = 0. #1e-13
 
   # set pressure grid (ie, vertical grid)
-  p = set_press_grid(Nlev,pmin,pmax,cld,pt,dpc,tauc0,src)
+  p = set_press_grid(Nlev,pmin,pmax)
 
   # ensure p10 is in pressure grid, for transit spectra and if used
   if (src == "trns" and fp10):
     ip    = np.where(abs(p-p10) == min(abs(p-p10)))[0]
-    #if( ip[0] == Nlev-1 ):
-    #  ip[0] = Nlev-2
-    p[ip] = p10    
-
-  # set temperature profile -- currently assumes isothermal
-  if not rdtmp:
-    t     = np.zeros(Nlev)
-    t[:]  = t0
-  else:
-    dat  = readdat(fntmp,skptmp) # [ levels x input columns]
-    pd   = dat[:,colpt-1]*psclt
-    td   = dat[:,colt-1]
-    td_interp = interp1d(pd,td,fill_value="extrapolate")
-    t    = td_interp(p)
-    t[-1]= t0 # set surface / lower boundary temperature   
+    p[ip] = p10     
 
   # set gas profiles -- either vertically constant or read in
   f    = np.zeros([Ngas,Nlev])
@@ -152,6 +137,18 @@ def setup_atm(Nlev,Ngas,gasid,mmw0,pmin,pmax,
   if (ref and src == 'trns'):
     nu = refractivity(f,nu0,mmw0,mmr,m)
 
+  # set temperature profile, either from user-defined model or read-in
+  if not rdtmp:
+    t  = np.zeros(Nlev)
+    t0 = 0.
+  else:
+    dat  = readdat(fntmp,skptmp) # [ levels x input columns]
+    pd   = dat[:,colpt-1]*psclt
+    td   = dat[:,colt-1]
+    td_interp = interp1d(pd,td,fill_value="extrapolate")
+    t    = td_interp(p)
+    t0   = t[-1] # set surface / lower boundary temperature
+
   # do hydrostatic calculation
   #tstart = time.time()
   if (src == "trns" and fp10):
@@ -160,7 +157,7 @@ def setup_atm(Nlev,Ngas,gasid,mmw0,pmin,pmax,
     z,grav = hydrostat(Nlev,p,t,m,Mp,Rp,gp)
   #print('Hydrostatic calculation timing (s): ',time.time()-tstart)
 
-  return p,t,z,grav,f,fb,m,nu
+  return p,t,t0,z,grav,f,fb,m,nu
 #
 #
 # hydrostatic calculation
@@ -252,7 +249,7 @@ def hydrostat(Nlev,p,t,m,Mp,Rp,gp,ip=-1):
 #
 # inputs:
 #
-#        f    - gas mixing ratios, order is: Ar, CH4, CO2, H2, H2O, He, N2, O2, O3
+#        f    - gas mixing ratios
 #       fb    - background gas volume mixing ratio
 #       mb    - background gas mean molar weight (g/mole)
 #     mmw0    - gas molar weights (see set_gas_info)
@@ -267,7 +264,7 @@ def mmw(f,fb,mb,mmw0,mmr):
   # constants
   Na    = 6.0221408e23   # avogradro's number
 
-  # ordering is: Ar, CH4, CO2, H2, H2O, He, N2, O2, O3
+  # mean molar weight if mixing ratios are mass versus volume
   if mmr:
     de    = np.sum(f/mmw0[:,np.newaxis],axis=0) + fb/mb
     id    = np.copy(de)
@@ -285,7 +282,7 @@ def mmw(f,fb,mb,mmw0,mmr):
 #
 #   inputs:
 #
-#     f       -  mixing ratios of [Ar,CH4,CO2,H2O,N2,O2]
+#     f       -  gas mixing ratios
 #   nu0       -  species refractivity at STP
 #  mmw0       -  species mean molar weight (grams per mole)
 #   mmr       -  indicates if mixing ratios are mass vs. volume
@@ -329,122 +326,67 @@ def refractivity(f,nu0,mmw0,mmr,m):
 # notes:
 #        all input pressures must have same units
 #
-def set_press_grid(Nlev,pmin,pmax,cld,pt,dpc,tauc0,src):
+def set_press_grid(Nlev,pmin,pmax):
 
-  Nlay = Nlev - 1
-
-  # "small" cloud optical depth
-  taus  = 0.22
-
-  # large-enough optical depth that direct beam is small
-  taul  = 2.0
-
-  # large optical depth in opaque cloud portion
-  #taull = 10.0
-
-  # if doing a cloudy calc, accomodate cloud in grid
-  if cld:
-
-  # approach for diffuse rt solver is easier
-    if (src != 'phas'):
-      p     = np.logspace(np.log10(pmin),np.log10(pmax),Nlev)
-
-      # force layers nearest to top/bottom of cloud to coincide with cloud
-      it    = np.where(abs(p-pt) == min(abs(p-pt)))[0]
-      if (it == Nlay):
-        it = Nlay-1
-      p[it] = pt
-      pb    = pt + dpc
-      ib    = np.where(abs(p-pb) == min(abs(p-pb)))[0]
-      if (it == ib):
-        ib  = it + 1
-      p[ib] = pb
-
-    else:
-      # if cloud is thin, only need one layer
-      if (tauc0 <= taus):
-
-        Npc = 1
-
-        # pressure grid from top of atmosphere to surface
-        p0    = np.logspace(np.log10(pmin),np.log10(pmax),Nlev-Npc-1)
-        if (pmin == pt):
-          p0[0] = 0.5*(p0[0] + p0[1])
-        if (pmax == pt + dpc):
-          p0[-1] = 0.5*(p0[-1] + p0[-2])
-
-        # pressure grid within cloud
-        pc    = np.logspace(np.log10(pt),np.log10(pt+dpc),Npc+1)
-
-        # combined pressure grid
-        p     = np.unique(sorted(np.append(p0,pc)))
-
-      # if cloud is thick, logic for avoiding sharp boundary
-      else:
-
-        # number of taus to reach optical depth large enough to extinct direct beam
-        Npc = math.ceil(min(taul,tauc0)/taus)
-
-        # ensure the upper grid doesn't extend beneath the cloud
-        if (Npc*dpc*taus/tauc0 > pt + dpc):
-          Npc = math.floor((pt + dpc)/(dpc*taus/tauc0))
-
-        # pressure grid through cloud transition zone
-        pc = pt + np.arange(Npc)*dpc*taus/tauc0
-
-        # include cloud base
-        pc = np.append(pc,pt+dpc)
-
-        # pressure grid from top of atmosphere to surface
-        p0    = np.logspace(np.log10(pmin),np.log10(pmax),Nlev-Npc-1)
-        if (pmin == pt):
-          p0[0] = 0.5*(p0[0] + p0[1])
-        if (pmax == pt + dpc):
-          p0[-1] = 0.5*(p0[-1] + p0[-2])
-
-        # combined pressure grid
-        p     = np.unique(sorted(np.append(p0,pc)))
-
-
-  else: # otherwise, simple logarithmic gridpoint spacing
-
-    p     = np.logspace(np.log10(pmin),np.log10(pmax),Nlev)
+  # simple logarithmic gridpoint spacing
+  p = np.logspace(np.log10(pmin),np.log10(pmax),Nlev)
 
   return p
 #
 #
-# function for reading ascii-formatted, space-separated data
+# function for converting rfast mmr quantities to vmr
 #
 # inputs:
 #
-#       fn    - filename
-#       lskp  - header lines to skp
+#       mmw0  - gas molar weights, from set_gas_info
+#  species_r  - radiatively active species names
+#          m  - level-dependent atmospheric molecular weight (kg/molec)
+#         mb  - background gas molar weight
+#         f0  - user-input gas mmrs
+#          f  - gas mmrs [Ngas x Nlev]
+#         fb  - background gas mmr
 #
 # outputs:
 #
-#       dat   - matrix of read-in data
+#       f,fb,f0 converted from mmr to vmr
 #
-def readdat(fn,lskp):
-
-  f      = open(fn, 'r')
-  lcount = 0
-  for line in f: # count number of input data lines
-    if (lcount == lskp+1):
-      line = line.strip()
-      columns = line.split()
-      ndat = len(columns)     # number of input columns
-    lcount += 1               # counts number of lines
-  f.seek(0)                   # rewind file
-  dat    = np.zeros([lcount-lskp,ndat]) # for storing data
-  for i in range(lskp):       # read header
-    hdr = f.readline()
-  il = 0
-  for line in f:
-    line = line.strip()
-    columns = line.split()
-    for i in range(ndat):
-      dat[il,i] = float(columns[i])
-    il += 1
-  f.close()
-
-  return dat
+def mmr2vmr(mmw0,gasid,species_r,m,mb,f0,fb,f):
+  Na = 6.0221408e23   # avogradro's number
+  f  = np.multiply(np.outer(1/mmw0,m*1e3*Na),f)
+  fb = m*1e3*Na/mb*fb
+  i = 0
+  for id in species_r:
+    ig    = gasid.index(id.lower())
+    f0[i] = m[-1]*1e3*Na/mmw0[ig]*f0[i]
+    i     = i + 1
+  ret = f,fb,f0
+  return ret
+#
+#
+# function for converting rfast vmr quantities to mmr
+#
+# inputs:
+#
+#       mmw0  - gas molar weights, from set_gas_info
+#  species_r  - radiatively active species names
+#          m  - level-dependent atmospheric molecular weight (kg/molec)
+#         mb  - background gas molar weight
+#         f0  - user-input gas mmrs
+#          f  - gas mmrs [Ngas x Nlev]
+#         fb  - background gas mmr
+#
+# outputs:
+#
+#       f,fb,f0 converted from vmr to mmr
+#
+def vmr2mmr(mmw0,gasid,species_r,m,mb,f0,fb,f):
+  Na = 6.0221408e23   # avogradro's number
+  f  = np.multiply(np.outer(mmw0,1/(m*1e3*Na)),f)
+  fb = mb/(m*1e3*Na)*fb
+  i = 0
+  for id in species_r:
+    ig    = gasid.index(id.lower())
+    f0[i] = mmw0[ig]/(m[-1]*1e3*Na)*f0[i]
+    i     = i + 1
+  ret = f,fb,f0
+  return ret

@@ -3,20 +3,26 @@ import emcee
 import corner
 import h5py
 import sys
-import numpy               as np
-import matplotlib.pyplot   as plt
-from   astropy.table       import Table, Column, MaskedColumn
-from   astropy.io          import ascii
-from   rfast_routines      import spectral_grid
-from   rfast_routines      import gen_spec
-from   rfast_routines      import kernel_convol
-from   rfast_routines      import gen_spec_grid
-from   rfast_routines      import inputs
-from   rfast_routines      import init
-from   rfast_routines      import init_3d
-from   rfast_atm_routines  import set_gas_info
-from   rfast_atm_routines  import setup_atm
-from   rfast_opac_routines import init_cloud_optics
+import numpy             as np
+import matplotlib.pyplot as plt
+from astropy.table       import Table, Column, MaskedColumn
+from astropy.io          import ascii
+from rfast_routines      import spectral_grid
+from rfast_routines      import gen_spec
+from rfast_routines      import kernel_convol
+from rfast_routines      import gen_spec_grid
+from rfast_routines      import inputs
+from rfast_routines      import init
+from rfast_routines      import init_rt
+from rfast_atm_routines  import set_gas_info
+from rfast_atm_routines  import setup_atm
+from rfast_atm_routines  import mmr2vmr
+from rfast_atm_routines  import vmr2mmr
+from rfast_opac_routines import opacities_info
+from rfast_user_models   import surfalb
+from rfast_user_models   import init_cloud_optprops
+from rfast_user_models   import cloud_optprops
+from rfast_user_models   import cloud_struct
 
 # simple routine for importing emcee chain from h5 file
 def reademceeh5(fn,nburn,thin,flatten=False):
@@ -55,19 +61,21 @@ else:
   sys.argv.append(filename_scr) # poor practice, but prevents bug when importing Fx
 
 # obtain input parameters from script
-fnr,fnn,fns,dirout,Nlev,pmin,pmax,bg,\
-species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,imix,\
-t0,rdtmp,fntmp,skptmp,colt,colpt,psclt,\
+fnr,fnn,fns,dirout,datdir,opcs,Nlev,pmin,pmax,bg,\
+species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,mmr,\
+tpars,rdtmp,fntmp,skptmp,colt,colpt,psclt,\
 species_l,species_c,\
-lams,laml,res,regrid,smpl,opdir,\
-Rp,Mp,gp,a,As,em,\
-grey,phfc,w,g1,g2,g3,pt,dpc,tauc0,lamc0,fc,\
-ray,cld,ref,sct,fixp,pf,fixt,tf,p10,fp10,\
+lams,laml,res,regrid,smpl,\
+Rp,Mp,gp,a,Apars,em,\
+cld,Ncld,opars,cpars,fpars,lamc0,\
+ray,ref,sct,fixp,pf,fixt,tf,p10,fp10,\
 src,\
-alpha,ntg,\
+alpha,ntg,mus,muo,dphi,\
 Ts,Rs,\
-ntype,snr0,lam0,rnd,\
-clr,fmin,mmr,nwalkers,nstep,nburn,thin,restart,progress = inputs(filename_scr)
+ntype,snr0,lam0,npars,rnd,\
+rcmp,cvmr,fmin,\
+nwalkers,nstep,nburn,thin,restart,progress,chkpnt,ncheck,nsamps,\
+randlr,fRlr = inputs(filename_scr)
 
 # input data filename
 fn_dat = fnn + '.dat'
@@ -76,12 +84,23 @@ fn_dat = fnn + '.dat'
 Ngas,gasid,mmw0,ray0,nu0,mb,rayb = set_gas_info(bg)
 
 # get initial gas mixing ratios
-mmr0 = False
-if (imix == 1): mmr0 = True
-p,t,z,grav,f,fb,m,nu = setup_atm(Nlev,Ngas,gasid,mmw0,pmin,pmax,
-                                 t0,rdtmp,fntmp,skptmp,colt,colpt,psclt,
-                                 species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,
-                                 mmr0,mb,Mp,Rp,cld,pt,dpc,tauc0,p10,fp10,src,ref,nu0)
+p,t,t0,z,grav,f,fb,m,nu = setup_atm(Nlev,Ngas,gasid,mmw0,pmin,pmax,
+                                    tpars,rdtmp,fntmp,skptmp,colt,colpt,psclt,
+                                    species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,
+                                    mmr,mb,Mp,Rp,p10,fp10,src,ref,nu0)
+
+# convert between mmr and vmr, if needed
+if ( mmr and cvmr ):
+  # convert input mmr to vmr
+  f,fb,f0 = mmr2vmr(mmw0,gasid,species_r,m,mb,f0,fb,f)
+if ( not mmr and (rcmp == 'mmr') and (not cvmr) ):
+  # convert input vmr to mmr
+  f,fb,f0 = vmr2mmr(mmw0,gasid,species_r,m,mb,f0,fb,f)
+
+# flag to spectral model to indicate use of mass mixing ratios
+mmrr = False
+if (rcmp == 'mmr' and (not cvmr) ):
+  mmrr = True
 
 # read input data
 data        = ascii.read(dirout+fn_dat,data_start=1,delimiter='|')
@@ -96,7 +115,7 @@ Rpi = Rp
 # generate wavelength grids
 Nres             = 3 # no. of res elements to extend beyond grid edges to avoid edge sensitivity (2--4)
 if regrid:
-  lam_hr,dlam_hr = gen_spec_grid(lams,laml,np.float_(res)*smpl,Nres=np.rint(Nres*smpl))
+  lam_hr,dlam_hr = gen_spec_grid(lams,laml,res*smpl,Nres=np.rint(Nres*smpl))
 else:
   x_low = min(0.01,min(lam)-dlam[0]*Nres) # note: prevent min wavelength of 0 um
   x_hgh = max(lam)+dlam[-1]*Nres
@@ -106,15 +125,25 @@ else:
 mode           = np.copy(lam_hr)
 mode[:]        = 1
 
+# inform user of key opacities information
+opacities_info(datdir,opcs)
+
+# initialize disk integration, direct beam quantities
+threeD,interp_beta = init_rt(src,ntg,datdir)
+rtpars = threeD,interp_beta,mus,muo,dphi
+
 # initialize opacities and convolution kernels
-sigma_interp,cia_interp,ncia,ciaid,kern = init(lam,dlam,lam_hr,species_l,species_c,opdir,pf,tf,mode=mode)
+sigma_interp,cia_interp,ncia,ciaid,kern = init(lam,dlam,lam_hr,dlam_hr,species_l,species_c,datdir,opcs,pf,tf,mode=mode)
 
-# initialize cloud asymmetry parameter, single scattering albedo, scaled extinction efficiency
-gc,wc,Qc = init_cloud_optics(lam_hr,g1,g2,g3,w,lamc0,grey,cld,opdir)
-tauc     = tauc0*Qc
+# initialize cloud optical properties
+optin = init_cloud_optprops(cld,Ncld,datdir,lam_hr)
 
-# initialize disk integration quantities
-threeD   = init_3d(src,ntg)
+# package parameters for user-defined routines
+TARGETUF1
+TARGETUT1
+TARGETUA1
+TARGETUO1
+TARGETUC1
 
 # parameter names
 TARGETA1
@@ -122,27 +151,105 @@ TARGETA2
 TARGETA3
 TARGETA4
 ndim   = len(names)
+nd0    = 0
 
 # import chain data
 samples,lnprob = reademceeh5(dirout+fnr+'.h5',nburn,thin)
 
-# print reduced chi-squared
+# get reduced chi-squared and bayesian information criterion (bic)
 lnp_max = np.amax(lnprob)
 pos_max = np.where(lnprob == lnp_max)
-print("Reduced chi-squared: ",-2*lnp_max/(dat.shape[0]-ndim))
+chinu = -2*lnp_max/(dat.shape[0]-ndim)
+bic   = ndim*np.log(dat.shape[0]) - 2*lnp_max
 
 # relevant sizes
 nstep    = samples.shape[0]
 nwalkers = samples.shape[1]
 ndim     = samples.shape[2]
 
-# if doing center-log ratio, transform back to mixing ratio
-if clr:
+# bpics -- thorngren et al. (2025; https://arxiv.org/abs/2510.00169)
+from rfast_retrieve import lnprior
+nsamp    = nstep*nwalkers
+ln_prior = np.zeros(nsamp)
+samplesf = samples.reshape((-1,ndim))
+for isamp in range(nsamp): ln_prior = lnprior(samplesf[isamp])
+lnl_samples = lnprob.reshape((-1)) - ln_prior
+mean_lnl    = np.average(lnl_samples)
+bpics = -2*mean_lnl + 2*ndim
+
+# if doing center-log ratio, transform back to volume mixing ratio
+if (rcmp == 'clr'):
   TARGETA5
   xi   = samples[:,:,gind]
   clrs = np.sum(np.exp(xi),axis=2) + np.exp(-np.sum(xi,axis=2))
   clrs = np.repeat(clrs[:,:,np.newaxis], len(gind), axis=2)
   samples[:,:,gind] = np.log10(np.divide(np.exp(samples[:,:,gind]),clrs))
+
+# if doing partial pressures, transform back to volume mixing ratio if requested
+if ( (rcmp == 'ppr') and cvmr):
+  TARGETA5
+  TARGETC5
+  pi   = samples[:,:,gind]
+  for i in range(len(gind)):
+    if glog[i]:
+      pi[:,:,i] =  np.power(10,pi[:,:,i])
+      truths[gind[i]] = np.log10(np.power(10,truths[gind[i]])/pmax)
+    else:
+      truths[gind[i]] = truths[gind[i]]/pmax
+  ptot = np.sum(pi,axis=2)
+  TARGETD5
+  if not pmx:
+    names    = np.append(r"log $p_{0}$",names)
+    truths   = np.append(np.log10(pmax),truths)
+    samples0 = np.copy(samples)
+    samples  = np.zeros((nstep,nwalkers,ndim+1))
+    samples[:,:,0]  = np.log10(ptot)
+    samples[:,:,1:] = samples0
+    pmax  = ptot
+    pmax0 = np.copy(pmax)
+    gind  = np.int32(gind) + 1
+    ndim  = ndim + 1
+    nd0   = 1
+  else:
+    TARGETE5
+    names[ipmax]  = r"log $p_{0}$"
+    truths[ipmax] = np.log10(pmax)
+    TARGETF5
+    pmax0 = np.copy(pmax)
+    samples[:,:,ipmax] = np.log10(pmax)
+  f    = np.divide(pi,np.repeat(pmax[:,:,None],len(gind),axis=2))
+  for i in range(len(gind)):
+    if glog[i]:
+      samples[:,:,gind[i]] = np.log10(f[:,:,i])
+    else:
+      samples[:,:,gind[i]] = f[:,:,i]
+
+# if doing mass mixing ratio, transform back to volume mixing ratio if requested
+if ( (rcmp == 'mmr') and cvmr):
+  TARGETA5
+  TARGETB5
+  TARGETC5
+  Na   = 6.0221408e23   # avogradro's number
+  f    = samples[:,:,gind]
+  mw0  = np.copy(f)
+  i    = 0
+  for id in gnam:
+    ig         = gasid.index(id.lower())
+    mw0[:,:,i] = mmw0[ig]
+    if glog[i]:
+      f[:,:,i] =  np.power(10,f[:,:,i])
+    i+=1
+  fb   = 1 - np.sum(f,axis=2)
+  de   = np.sum(np.divide(f,mw0),axis=2) + fb/mb
+  id   = np.copy(de)
+  id[:]= 1
+  m  = np.divide(id,de)/1.e3/Na # kg/molec
+  f  = np.multiply(f,np.divide(np.repeat(m[:,:,None],len(gind),axis=2)*1e3*Na,mw0)) # as vmr
+  for i in range(len(gind)):
+    if glog[i]:
+      samples[:,:,gind[i]] = np.log10(f[:,:,i])
+    else:
+      samples[:,:,gind[i]] = f[:,:,i]
 
 # plot the walker positions in each step
 fig, axes = plt.subplots(ndim, 1, figsize=(8, 4 * ndim), tight_layout=True)
@@ -162,17 +269,30 @@ plt.close(fig)
 
 # plot best-fit model and residuals
 gp = -1 # reverts to using Mp if gp not retrieved
+
+# get best-fit parameters
 TARGETA6
 TARGETA7
+TARGETAp1
+if ( (rcmp == 'ppr') and cvmr): pmax = 1.
 TARGETA8
-x0 = f0,pmax,Rp,Mp,gp,As,pt,dpc,tauc0,fc,t0,a,gc,wc,Qc,alpha,mb,rayb
+if ( (rcmp == 'ppr') and cvmr): pmax = pmax0[pos_max][0]
+
+# package parameters for user-defined routines
+TARGETUF2
+TARGETUT2
+TARGETUA2
+TARGETUO2
+TARGETUC2
+
+x0 = f0,pmax,Rp,Mp,gp,Apars,tpars,opars,cpars,fpars,a,alpha,mb,rayb
 y  = lam_hr,pmin,Ngas,mmw0,nu0,em,Ts,Rs,ray0,gasid,ncia,ciaid,species_l,species_c,\
-     Rpi,sigma_interp,cia_interp,kern,ray,ref,cld,sct,phfc,fixp,pf,fixt,tf,mmr,\
-     p10,fp10,src,threeD,fntmp,skptmp,colt,colpt,psclt,species_r,fnatm,skpatm,\
+     Rpi,sigma_interp,cia_interp,kern,optin,ray,ref,cld,Ncld,lamc0,sct,fixp,pf,fixt,tf,mmrr,\
+     p10,fp10,src,rtpars,fntmp,skptmp,colt,colpt,psclt,species_r,fnatm,skpatm,\
      colr,colpr,psclr,Nlev
 
 # determine correct label for y axis
-if (src == 'diff' or src == 'scnd' or src == 'cmbn' or src == 'phas'):
+if (src == 'diff' or src == 'scnd' or src == 'cmbn' or src == 'phas' or src == 'drct'):
   ylab = 'Planet-to-Star Flux Ratio'
 if (src == 'thrm'):
   ylab = r'Specific flux (W/m$^2$/${\rm \mu}$m)'
@@ -180,16 +300,17 @@ if (src == 'trns'):
   ylab = r'Transit depth'
 
 # best-fit model
-from rfast_retrieve import Fx
+from rfast_user_models import Fx
+F1,F2 = Fx(x0,y)
 plt.errorbar(lam, dat, yerr=err, fmt=".k")
-plt.plot(lam, Fx(x0,y), drawstyle='steps-mid')
+plt.plot(lam, F2, drawstyle='steps-mid')
 plt.ylabel(ylab)
 plt.xlabel(r'Wavelength (' + u'\u03bc' + 'm)')
 plt.savefig(dirout+fnr+'_bestfit.png',format='png',bbox_inches='tight')
 plt.close()
 
 # residuals
-plt.errorbar(lam, dat-Fx(x0,y), yerr=err, fmt=".k")
+plt.errorbar(lam, dat-F2, yerr=err, fmt=".k")
 plt.ylabel(ylab)
 plt.xlabel(r'Wavelength (' + u'\u03bc' + 'm)')
 plt.savefig(dirout+fnr+'_residuals.png',format='png',bbox_inches='tight')
@@ -205,4 +326,49 @@ for i in range(len(names)):
   std[1,i] = np.diff(prcnt)[1]
 colnames = ['Parameter','Input','Mean','- sig','+ sig']
 data_out = Table([names,truths,mean,std[0,:],std[1,:]],names=colnames)
-ascii.write(data_out,dirout+fnr+'.tab',format='fixed_width',overwrite=True)
+data_out.meta['Chi-squared'] = chinu*(dat.shape[0]-ndim)
+data_out.meta['Reduced chi-squared'] = chinu
+data_out.meta['BIC'] = bic
+data_out.meta['BPICS'] = bpics
+data_out.write(dirout+fnr+'.ecsv',overwrite=True)
+
+# pull samples from chain for secondary distributions
+from rfast_retrieve import theta_to_xy
+Na     = 6.0221408e23   # avogradro's number
+Nlam   = lam.shape[0]
+samples,lnprob = reademceeh5(dirout+fnr+'.h5',nburn,thin,flatten=True) # grab original, unconverted samples
+samps  = samples[np.random.randint(len(samples), size=nsamps)]
+Fx_arr = np.zeros([nsamps,Nlam])
+m_arr  = np.zeros(nsamps)
+for i in range(nsamps):
+  theta = samps[i]
+  x,y   = theta_to_xy(theta)
+  F1i,F2i,atmi = Fx(x,y,atm_mod=True)
+  Fx_arr[i,:] = F2i
+  p,t,z,grav,f,fb,m = atmi
+  m_arr[i] = m[-1]*Na*1e3
+
+# from forward model samples, compute median, 1-, and 2-sigma error swaths
+Fx_sig = np.zeros([5,Nlam])
+for i in range(Nlam):
+  percentiles=np.percentile(Fx_arr[:,i],[4.55, 15.9, 50, 84.1, 95.45])
+  Fx_sig[:,i] = percentiles[:] # order is -2 sig, -1 sig, med, +1 sig, +2 sig
+
+# plot spectral swaths
+plt.errorbar(lam, dat, yerr=err, fmt=".k")
+plt.fill_between(lam,Fx_sig[0,:],Fx_sig[4,:],facecolor='xkcd:steel blue',alpha=0.5,edgecolor='None',step='mid')  
+plt.fill_between(lam,Fx_sig[1,:],Fx_sig[3,:],facecolor='xkcd:steel blue',alpha=0.8,edgecolor='None',step='mid')
+plt.plot(lam,Fx_sig[3,:],color='xkcd:steel blue',drawstyle='steps-mid')
+plt.ylabel(ylab)
+plt.xlabel(r'Wavelength (' + u'\u03bc' + 'm)')
+plt.xscale('linear')
+plt.yscale('linear')
+plt.xlim([min(lam),max(lam)])
+plt.savefig(dirout+fnr+'_swaths.png',format='png',bbox_inches='tight')
+plt.close()
+
+# example histogram for molar mass
+plt.hist(m_arr, density=True, bins=30, alpha=0.5, color='xkcd:steel blue')
+plt.ylabel('Probability desnity')
+plt.xlabel(r'Atmospheric molar mass (g mol$^{-1}$)')
+plt.savefig(dirout+fnr+'_mmw.png',format='png',bbox_inches='tight')

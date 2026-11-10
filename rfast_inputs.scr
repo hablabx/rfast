@@ -6,9 +6,14 @@ fnn       = earth_refl_demo_snr20       # noisy spectrum filename format [w/o .d
 fnr       = earth_refl_demo_snr20_14dim # output retrieval filename format [w/o .h5 extension]
 dirout    =                             # directory to store all outputs
 #
+# syntax for spectral data inputs
+#
+datdir    =                  # path to rfast input data, including hi-res opacities
+opcs      = 2024_midT_1cm-1  # line absorbers collection folder name
+#
 # parameter for selecting different spectral models
 #
-src       = diff     # source type: 'diff','thrm','scnd','cmbn','trns','phas'
+src       = diff     # source type: 'diff','thrm','scnd','cmbn','trns','drct','phas'
 #
 # parameters defining atmospheric chemical model
 #
@@ -16,66 +21,62 @@ Nlev      = 50       # number of atmospheric levels
 pmin      = 1.00e0   # top of atmosphere pressure (Pa)
 pmax      = 1.01e5   # bottom of atmosphere pressure (Pa)
 bg        = ar       # background gas ('ar','ch4','co2','h2','he','n2','o2')
-species_r = n2,o2,h2o,o3,co2,ch4                   # radiatively-active species; from: ar,n2,o2,h2o,o3,co2,ch4,h2,he,n2o,co
+species_r = n2,o2,h2o,o3,co2,ch4                   # radiatively-active species; from: ar,n2,o2,h2o,o3,co2,ch4,h2,he,n2o,co,so2,nh3,hcn,c2h2,c2h4,c2h6
 f0        = 0.78,0.21,3.e-3,7.e-7,4.e-4,2.e-6      # vmrs for active gases; **same order as species_r**
+#
+# optional: read-in gas profiles from chemical structure file
+#
 rdgas     = False            # read gas volume mixing ratio profiles from file?
 fnatm     = icrccm_62_v2.atm # filename for reading in gas vmr profiles
 skpatm    = 11               # header lines to skip in atm file
 colr      = 10,9,3,5,4,8,6,7 # columns for active gases; overrides fr parameter; **same order as species_r**
 colpr     = 1                # column in fnatm for pressure
 psclr     = 1.               # parameter to multiply fnatm pressure by to scale to Pa
-imix      = 0                # 0 -> mixing ratios are vmrs | 1 -> mixing ratios are mmrs
+mmr       = False            # True -> inputs are mass mixing ratios | False -> inputs are vmrs
 #
 # parameters defining thermal structure model
 #
-t0        = 294.     # temperature at pmax (K)
-rdtmp     = False    # read temperature-pressure profile from file? otherwise isotherm at t0
+tpars     = 294.      # atmospheric temperature, assumed isotherm in rfast_user_models
+rdtmp     = False     # read temperature-pressure profile from file? otherwise isotherm at t0
 fntmp     = icrccm_62_v2.atm # filename for reading in gas vmr profiles
-skptmp    = 11       # header lines to skip in thermal structure file
-colt      = 2        # column in fntmp for temperature
-colpt     = 1        # column in fntmp for pressure
-psclt     = 1.       # parameter to multiply fntmp pressure by to scale to Pa
+skptmp    = 11        # header lines to skip in thermal structure file
+colt      = 2         # column in fntmp for temperature
+colpt     = 1         # column in fntmp for pressure
+psclt     = 1.        # parameter to multiply fntmp pressure by to scale to Pa
 #
 # define line and cia absorbers
 #
-species_l = ch4,co2,h2o,o2,o3,n2o,co # line absorber species to include: ch4,co2,h2o,o2,o3,n2o,co
+species_l = ch4,co2,h2o,o2,o3        # line absorber species to include: ch4,co2,h2o,o2,o3,n2o,co,h2,n2,so2,nh3,hcn,c2h2,c2h4,c2h6
 species_c = n2,o2                    # cia cases to include: co2,h2,n2,o2
 #
 # wavelength grid parameters
 #
 lams      = 0.2,0.4,1.0   # short wavelength cutoff (um)
 laml      = 0.4,1.0,1.8   # long wavelength cutoff (um)
-res       = 7,140,40      # spectral resolving power (lam/dlam)
-regrid    = True     # use input spectral grid, or generate new?
-smpl      = 10.      # factor to oversample by in monochromatic calculation
-opdir     =          # path to hi-res opacities folder
+res       = 7,140,70      # spectral resolving power (lam/dlam)
+regrid    = True     # if true, generates new spectral grid; false uses grid from earlier .raw file
+smpl      = 20.      # factor to oversample by in monochromatic calculation
 #
 # key planetary parameters
 #
-Rp        = 1.0      # planet radius (Re)
-Mp        = 1.0      # planet mass (Me)
-a         = 1.0      # orbit distance (au)
-As        = 0.05     # surface albedo
-em        = 1.0      # surface emissivity
+Rp        = 1.0         # planet radius (Re)
+Mp        = 1.0         # planet mass (Me)
+a         = 1.0         # orbit distance (au)
+Apars     = 0.05        # grey surface albedo
+em        = 1.0         # surface emissivity
 #
 # parameters defining cloud model
 #
-grey      = False    # assume grey cloud properties? (false -> blended liq/ice h2o)
-phfc      = 0        # 0 = HG | 1 = TTHG cloud phase function; only if 'phas'
-w         = 1.00     # cloud single scattering albedo, if grey
-g1        = 0.86     # cloud asymmetry parameter (first phase function moment; only if grey)
-g2        = 0.79     # cloud second phase function moment (only if 'phas'; recommend grey = True)
-g3        = 0.67     # cloud third  phase function moment (only if 'phas'; recommend grey = True)
-pt        = 6.e4     # cloud top pressure (Pa)
-dpc       = 1.e4     # cloud thickness (Pa)
-tauc0     = 10.      # cloud extinction optical thickness
-lamc0     = 0.55     # wavelength where tauc0 is specified (um)
-fc        = 0.50     # cloud fraction
+cld       = True          # include cloud?
+Ncld      = 1             # number of cloud/aerosol species
+opars     =               # cloud optics properties, assumed 50/50 liquid/ice water in rfast_user_models
+fpars     = 0.50          # cloud coverage parameters; fc, see rfast_user_models
+cpars     = 6.e4,1.e4,10. # cloud vertical structure parameters; pt,dpc,tauc0, see rfast_user_models
+lamc0     = 0.55          # wavelength where tauc0 is specified (um)
 #
 # general flags to toggle on/off certain treatments
 #
 ray       = True     # include Rayleigh scattering?
-cld       = True     # include cloud?
 fixp      = False    # if true, omits pressure interpolation of line opacities
 pf        = 1.e5     # constant pressure (Pa) to use if fixp is true
 fixt      = False    # if true, omits temperature interpolation of opacities
@@ -93,6 +94,12 @@ sct       = True     # include forward scattering correction in transit case?
 alpha     = 0.       # phase angle (deg; used only w/'phas' option)
 ntg       = 10       # number of gauss and tchebyshev points for disk (only w/'phas')
 #
+# parameters for 1-d direct-beam version of model (src = 'drct')
+#
+mus       = 0.667    # solar zenith angle cosine
+muo       = 0.667    # observer zenith angle cosine
+dphi      = 90.      # solar-observer azimuth angle difference (deg) [0. deg -> forward scattering]
+#
 # host star parameters, used in noise model and 'thrm' or 'trns'
 #
 Ts        = 5780.    # host star effective temperature (K)
@@ -100,19 +107,33 @@ Rs        = 1.0      # host star radius (Rsun)
 #
 # parameters for noise calculation
 #
-ntype     = cerr     # noise type: 'csnr','cnse','cerr','plan','ezod','leak','detr','cppm'
-snr0      = 20.      # SNR at lam0; can have same no. of entries as res
-lam0      = 1.       # (um); can have same no. of entries as res
-rnd       = False    # randomize error bars or simply center on truth?
+ntype     = cerr                     # noise type: 'csnr','cnse','cerr','plan','ezod','leak','detr','cppm','user'
+snr0      = 20.                      # SNR at lam0; can have same no. of entries as res
+lam0      = 0.55                     # (um); can have same no. of entries as res
+npars     = 10.,3.0,6.5,270.,0.5     # noise model parameters for user-defined instrument model; only when ntype = 'user'
+rnd       = False                    # randomize error bars or simply center on truth?
 #
-# parameters for retrieval calculation
+# parameters for specifying composition in retrieval
+# note: clr = center-log ratio | ppr = partial pressure
+#
+rcmp      = vmr      # how composition is retrieved: vmr, mmr, ppr, clr
+cvmr      = True     # convert mmr or ppr retrievals back to vmr for plotting?
+fmin      = 1e-12    # if clr, minimim mixing ratio for clr priors (benneke & seager 2012)
+#
+# parameters for retrieval calculation and analysis
 #
 nwalkers  = 30       # emcee, number of walkers
-nstep     = 50       # emcee, number of steps
-nburn     = 10       # emcee, number of burn-in steps; negative -> count from end
+nstep     = 100      # emcee, number of steps
+nburn     = 0        # emcee, number of burn-in steps; negative -> count from end
 thin      = 1        # emcee, thinning parameter
-clr       = False    # it true, retrieval operates in center-log ratio
-fmin      = 1e-12    # minimim mixing ratio for clr priors, benneke & seager (2012)
-mmr       = False    # if true, retrieval operates in mass mixing ratios
 progress  = True     # display emcee progress bar?
 restart   = False    # restart emcee from fn + '.h5' backends file?
+chkpnt    = False    # do checkpointing for h5 I/O? efficient for clusters
+ncheck    = 1000     # if checkpointing, number of steps between output
+nsamps    = 500      # number of random samples to use for spectral swaths plot
+#
+# flags and parameters for randomization within mcmc
+#
+randr  = False # randomize spectral datapoints within mcmc?
+randlr = False # randomize the lo-res spectral grid of the truth spectrum?
+fRlr   = 1.    # number of spectral resolving power elements to randomize over; only when randlr = True
