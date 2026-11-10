@@ -1,6 +1,9 @@
-# import statements
-import emcee
+# import os and manage threading
 import os
+os.environ["OMP_NUM_THREADS"] = "1" # recommended to prevent interference with emcee parallelization
+
+# other import statements
+import emcee
 import time
 import sys
 import shutil
@@ -14,13 +17,17 @@ from rfast_routines      import kernel_convol
 from rfast_routines      import gen_spec_grid
 from rfast_routines      import inputs
 from rfast_routines      import init
-from rfast_routines      import init_3d
+from rfast_routines      import init_rt
 from rfast_atm_routines  import set_gas_info
 from rfast_atm_routines  import setup_atm
-from rfast_opac_routines import init_cloud_optics
-
-# recommended to prevent interference with emcee parallelization
-os.environ["OMP_NUM_THREADS"] = "1"
+from rfast_atm_routines  import mmr2vmr
+from rfast_atm_routines  import vmr2mmr
+from rfast_opac_routines import opacities_info
+from rfast_user_models   import surfalb
+from rfast_user_models   import init_cloud_optprops
+from rfast_user_models   import cloud_optprops
+from rfast_user_models   import cloud_struct
+from rfast_user_models   import Fx
 
 # get input script filename
 if len(sys.argv) >= 2:
@@ -29,19 +36,28 @@ else:
   filename_scr = input("rfast inputs script filename: ") # otherwise ask for filename
 
 # obtain input parameters from script
-fnr,fnn,fns,dirout,Nlev,pmin,pmax,bg,\
-species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,imix,\
-t0,rdtmp,fntmp,skptmp,colt,colpt,psclt,\
+fnr,fnn,fns,dirout,datdir,opcs,Nlev,pmin,pmax,bg,\
+species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,mmr,\
+tpars,rdtmp,fntmp,skptmp,colt,colpt,psclt,\
 species_l,species_c,\
-lams,laml,res,regrid,smpl,opdir,\
-Rp,Mp,gp,a,As,em,\
-grey,phfc,w,g1,g2,g3,pt,dpc,tauc0,lamc0,fc,\
-ray,cld,ref,sct,fixp,pf,fixt,tf,p10,fp10,\
+lams,laml,res,regrid,smpl,\
+Rp,Mp,gp,a,Apars,em,\
+cld,Ncld,opars,cpars,fpars,lamc0,\
+ray,ref,sct,fixp,pf,fixt,tf,p10,fp10,\
 src,\
-alpha,ntg,\
+alpha,ntg,mus,muo,dphi,\
 Ts,Rs,\
-ntype,snr0,lam0,rnd,\
-clr,fmin,mmr,nwalkers,nstep,nburn,thin,restart,progress = inputs(filename_scr)
+ntype,snr0,lam0,npars,rnd,\
+rcmp,cvmr,fmin,\
+nwalkers,nstep,nburn,thin,restart,progress,chkpnt,ncheck,nsamps,\
+randlr,fRlr = inputs(filename_scr)
+
+# unpackage parameters from user-defined routines
+TARGETUF1
+TARGETUT1
+TARGETUA1
+TARGETUO1
+TARGETUC1
 
 # input data filename
 fn_dat = fnn + '.dat'
@@ -50,12 +66,23 @@ fn_dat = fnn + '.dat'
 Ngas,gasid,mmw0,ray0,nu0,mb,rayb = set_gas_info(bg)
 
 # get initial gas mixing ratios
-mmr0 = False
-if (imix == 1): mmr0 = True
-p,t,z,grav,f,fb,m,nu = setup_atm(Nlev,Ngas,gasid,mmw0,pmin,pmax,
-                                 t0,rdtmp,fntmp,skptmp,colt,colpt,psclt,
-                                 species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,
-                                 mmr0,mb,Mp,Rp,cld,pt,dpc,tauc0,p10,fp10,src,ref,nu0)
+p,t,t0,z,grav,f,fb,m,nu = setup_atm(Nlev,Ngas,gasid,mmw0,pmin,pmax,
+                                    tpars,rdtmp,fntmp,skptmp,colt,colpt,psclt,
+                                    species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,
+                                    mmr,mb,Mp,Rp,p10,fp10,src,ref,nu0)
+
+# convert between mmr and vmr, if needed
+if ( mmr and (rcmp == 'vmr') ):
+  # convert input mmr to vmr
+  f,fb,f0 = mmr2vmr(mmw0,gasid,species_r,m,mb,f0,fb,f)
+if ( not mmr and (rcmp == 'mmr') ):
+  # convert input vmr to mmr
+  f,fb,f0 = vmr2mmr(mmw0,gasid,species_r,m,mb,f0,fb,f)
+
+# flag to spectral model to indicate use of mass mixing ratios
+mmrr = False
+if (rcmp == 'mmr'):
+  mmrr = True
 
 # read input data
 data        = ascii.read(dirout+fn_dat,data_start=1,delimiter='|')
@@ -70,54 +97,70 @@ Rpi = Rp
 # generate wavelength grids
 Nres             = 3 # no. of res elements to extend beyond grid edges to avoid edge sensitivity (2--4)
 if regrid:
-  lam_hr,dlam_hr = gen_spec_grid(lams,laml,np.float_(res)*smpl,Nres=np.rint(Nres*smpl))
+  lam_hr,dlam_hr = gen_spec_grid(lams,laml,res*smpl,Nres=np.rint(Nres*smpl))
 else:
   x_low = min(0.01,min(lam)-dlam[0]*Nres) # note: prevent min wavelength of 0 um
   x_hgh = max(lam)+dlam[-1]*Nres
   lam_hr,dlam_hr = spectral_grid(x_low,x_hgh,res=lam/dlam*smpl,lamr=lam)
 
 # assign photometric vs. spectroscopic points
-mode           = np.copy(lam_hr)
-mode[:]        = 1
+mode    = np.copy(lam)
+mode[:] = 1
+
+# initialize disk integration, direct beam quantities
+threeD,interp_beta = init_rt(src,ntg,datdir)
+rtpars = threeD,interp_beta,mus,muo,dphi
 
 # initialize opacities and convolution kernels
-sigma_interp,cia_interp,ncia,ciaid,kern = init(lam,dlam,lam_hr,species_l,species_c,opdir,pf,tf,mode=mode)
+sigma_interp,cia_interp,ncia,ciaid,kern = init(lam,dlam,lam_hr,dlam_hr,species_l,species_c,datdir,opcs,pf,tf,mode=mode)
 
-# initialize cloud asymmetry parameter, single scattering albedo, scaled extinction efficiency
-gc,wc,Qc = init_cloud_optics(lam_hr,g1,g2,g3,w,lamc0,grey,cld,opdir)
-tauc     = tauc0*Qc
-
-# initialize disk integration quantities
-threeD   = init_3d(src,ntg)
+# initialize cloud optical properties
+optin = init_cloud_optprops(cld,Ncld,datdir,lam_hr)
 
 # min and max center-log ratio, if doing clr retrieval
-if clr:
+if (rcmp == 'clr'):
   n     = len(f0) + 1
   ximin = (n-1.)/n*(np.log(fmin) - np.log((1.-fmin)/(n-1.)))
   ximax = (n-1)/n*(np.log(1-n*fmin) - np.log(fmin))
 
+# incorporate truth model spectral grid randomization, if requested
+if randlr:
+
+  # truth model parameters
+  x = f0,pmax,Rp,Mp,gp,Apars,tpars,opars,cpars,fpars,a,alpha,mb,rayb
+  y = lam_hr,pmin,Ngas,mmw0,nu0,em,Ts,Rs,ray0,gasid,ncia,ciaid,species_l,species_c,\
+      Rpi,sigma_interp,cia_interp,kern,optin,ray,ref,cld,Ncld,lamc0,sct,fixp,pf,fixt,tf,mmrr,\
+      p10,fp10,src,rtpars,fntmp,skptmp,colt,colpt,psclt,species_r,fnatm,skpatm,\
+      colr,colpr,psclr,Nlev
+
+  # hi-res truth model
+  Fd,Fd_hr = Fx(x,y,hires=True)
+  lamd_hr  = np.copy(lam_hr)
+  dlamd_hr = np.copy(dlam_hr)
+
 # log-prior function
-def lnprior(x):
+def lnprior(theta):
   TARGETP1
   TARGETP2
+  TARGETPp1
   TARGETP3
 
   # sum gaussian priors
   TARGETP4
 
-  # cloud base pressure
-  if cld:
-    pb = pt + dpc
-  else:
-    pb = -1
-
   # prior limits
-  TARGETP5 pb <= pmax:
-    return 0.0 + lng
+  TARGETP5:
+    if not cld:
+      return 0.0 + lng
+    else:
+      if ( TARGETP6 ):
+        return 0.0 + lng
+      else:
+        return -np.inf
   return -np.inf
 
-# log-likelihood function
-def lnlike(x):
+# convert fitted parameters to full suite of forward model parameters
+def theta_to_xy(theta):
 
   # reverts to using Mp if gp is not retrieved
   gp = -1
@@ -125,74 +168,66 @@ def lnlike(x):
   TARGETL1
   TARGETL2
   TARGETL3
+  TARGETLp1
   TARGETL4
-  x0 = f0,pmax,Rp,Mp,gp,As,pt,dpc,tauc0,fc,t0,a,gc,wc,Qc,alpha,mb,rayb
+
+  # package parameters for user-defined routines
+  TARGETUF2
+  TARGETUT2
+  TARGETUA2
+  TARGETUO2
+  TARGETUC2
+
+  # package parameters for call to forward model
+  x  = f0,pmax,Rp,Mp,gp,Apars,tpars,opars,cpars,fpars,a,alpha,mb,rayb
   y  = lam_hr,pmin,Ngas,mmw0,nu0,em,Ts,Rs,ray0,gasid,ncia,ciaid,species_l,species_c,\
-       Rpi,sigma_interp,cia_interp,kern,ray,ref,cld,sct,phfc,fixp,pf,fixt,tf,mmr,\
-       p10,fp10,src,threeD,fntmp,skptmp,colt,colpt,psclt,species_r,fnatm,skpatm,\
+       Rpi,sigma_interp,cia_interp,kern,optin,ray,ref,cld,Ncld,lamc0,sct,fixp,pf,fixt,tf,mmrr,\
+       p10,fp10,src,rtpars,fntmp,skptmp,colt,colpt,psclt,species_r,fnatm,skpatm,\
        colr,colpr,psclr,Nlev
 
-  return -0.5*(np.sum((dat-Fx(x0,y))**2/err**2))
+  return x,y
 
-# log-probability from Bayes theorem
-def lnprob(x):
-  lp = lnprior(x)
-  if not np.isfinite(lp):
-    return -np.inf
-  return lp + lnlike(x)
+# log-likelihood function
+def lnlike(theta):
 
-# forward model for emcee and analysis purposes; re-packages gen_spec routine
-def Fx(x,y):
+  # unperturbed datapoints
+  Fd = np.copy(dat)
 
-  f0,pmax,Rp,Mp,gp,As,pt,dpc,tauc0,fc,t0,a,gc,wc,Qc,alpha,mb,rayb = x
-  lam,pmin,Ngas,mmw0,nu0,em,Ts,Rs,ray0,gasid,ncia,ciaid,species_l,species_c,\
-  Rpi,sigma_interp,cia_interp,kern,ray,ref,cld,sct,phfc,fixp,pf,fixt,tf,mmr,\
-  p10,fp10,src,threeD,fntmp,skptmp,colt,colpt,psclt,species_r,fnatm,skpatm,\
-  colr,colpr,psclr,Nlev = y
+  # randomize lo-res truth wavelength grid, if requested
+  if randlr:
+    dlamr = fRlr*np.random.uniform(-0.5,0.5,len(res))*lams/res # random spectral shift
+    lam_lr,dlam_lr = gen_spec_grid(lams + dlamr,laml + dlamr,res,Nres=0)
+    kernr = kernel(lam_lr,lamd_hr,Dx=dlam_lr,Dx_hr=dlamd_hr,mode=mode)
+    Fd = kernel_convol(kernr,Fd_hr)
 
-  # force isothermal case
-  rdtmp = False
-
-  # force constant mixing ratios case and include all species
-  rdgas     = False
-
-  # initialize atmospheric model
-  p,t,z,grav,f,fb,m,nu = setup_atm(Nlev,Ngas,gasid,mmw0,pmin,pmax,
-                                   t0,rdtmp,fntmp,skptmp,colt,colpt,psclt,
-                                   species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,
-                                   mmr,mb,Mp,Rp,cld,pt,dpc,tauc0,p10,fp10,src,ref,nu0,gp=gp)
-
-  # scale cloud optical depths based on extinction efficiency
-  if cld:
-    tauc = tauc0*Qc
-  else:
-    tauc = np.zeros(len(lam))
+  # translate to full set of forward model parameters
+  x,y = theta_to_xy(theta)
 
   # call forward model
-  F1,F2 = gen_spec(Nlev,Rp,a,As,em,p,t,t0,m,z,grav,Ts,Rs,ray,ray0,rayb,f,fb,
-                   mmw0,mmr,ref,nu,alpha,threeD,
-                   gasid,ncia,ciaid,species_l,species_c,
-                   cld,sct,phfc,fc,pt,dpc,gc,wc,tauc,
-                   src,sigma_interp,cia_interp,lam,pf=pf,tf=tf)
+  F1,F2 = Fx(x,y,rdtmp=False,rdgas=False)
+  
+  return -0.5*(np.sum((Fd-F2)**2/err**2))
 
-  # degrade resolution
-  F_out = kernel_convol(kern,F2)
-
-  # "distance" scaling for thermal emission case
-  if (src == 'thrm'):
-    F_out = F_out*(Rp/Rpi)**2
-
-  return F_out
+# log-probability from Bayes theorem
+def lnprob(theta):
+  lp = lnprior(theta)
+  if not np.isfinite(lp):
+    return -np.inf
+  return lp + lnlike(theta)
 
 # syntax to identify main core of program
 if __name__ == '__main__':
 
+  # inform user of key opacities information
+  opacities_info(datdir,opcs)
+
   # test forward model
-  x  = f0,pmax,Rp,Mp,gp,As,pt,dpc,tauc0,fc,t0,a,gc,wc,Qc,alpha,mb,rayb
+  x  = f0,pmax,Rp,Mp,gp,Apars,tpars,opars,cpars,fpars,a,alpha,mb,rayb
   y  = lam_hr,pmin,Ngas,mmw0,nu0,em,Ts,Rs,ray0,gasid,ncia,ciaid,species_l,species_c,\
-       Rpi,sigma_interp,cia_interp,kern,ray,ref,cld,sct,phfc,fixp,pf,fixt,tf,mmr,\
-       p10,fp10,src,threeD,fntmp,skptmp,colt,colpt,psclt,species_r,fnatm,skpatm,\
+       Rpi,sigma_interp,cia_interp,kern,optin,ray,ref,cld,Ncld,lamc0,sct,fixp,pf,fixt,tf,mmrr,\
+       p10,fp10,src,rtpars,fntmp,skptmp,colt,colpt,psclt,species_r,fnatm,skpatm,\
        colr,colpr,psclr,Nlev
+  F1,F2 = Fx(x,y)
   if (src == 'diff' or src == 'scnd' or src == 'cmbn' or src == 'phas'):
     ylab = 'Planet-to-Star Flux Ratio'
   if (src == 'thrm'):
@@ -200,7 +235,7 @@ if __name__ == '__main__':
   if (src == 'trns'):
     ylab = r'Transit depth'
   plt.errorbar(lam, dat, yerr=err, fmt=".k")
-  plt.plot(lam,Fx(x,y))
+  plt.plot(lam, F2, drawstyle='steps-mid')
   plt.ylabel(ylab)
   plt.xlabel(r'Wavelength (' + u'\u03bc' + 'm)')
   plt.savefig(dirout+fnr+'_test.png',format='png',bbox_inches='tight')
@@ -210,8 +245,15 @@ if __name__ == '__main__':
   shutil.copy(filename_scr,dirout+fnr+'.log')
 
   # g(x) after benneke & seager (2012); only needed if doing clr retrieval
-  if clr:
+  if (rcmp == 'clr'):
     gx = np.exp((np.sum(np.log(f0)) + np.log(max(fmin,1-np.sum(f0))))/(len(f0) + 1))
+
+  # unpackage parameters from user-defined routines
+  TARGETUF1
+  TARGETUT1
+  TARGETUA1
+  TARGETUO1
+  TARGETUC1
 
   # retrieved parameters initial guess
   TARGETG1
@@ -228,7 +270,7 @@ if __name__ == '__main__':
       backend  = emcee.backends.HDFBackend(dirout+fnr+'.h5')
       backend.reset(nwalkers, ndim)
       # initialize walkers as a cloud around guess
-      pos = [guess + 1e-4*np.random.randn(ndim) for i in range(nwalkers)]
+      pos = guess + 1e-4*np.random.randn(nwalkers,ndim)
   else:
     if not os.path.isfile(dirout+fnr+'.h5'):
       print("rfast warning | major | h5 does not exist for restart")
@@ -243,13 +285,52 @@ if __name__ == '__main__':
 
   # multiprocessing implementation
   with Pool() as pool:
-
+  
     # initialize the sampler
     sampler = emcee.EnsembleSampler(nwalkers, ndim, lnprob, backend=backend, pool=pool)
+  
+    # run the mcmc w/backend
+    if not chkpnt:
+      
+      # run the mcmc
+      sampler.run_mcmc(pos, nstep, progress=progress)
+      
+    # run the mcmc w/checkpointing
+    else:
+      
+      # mcmc executed in increments
+      nstepn = 0
+      while (nstepn < nstep):
+      
+        # re-initialize the sampler, w/o backend
+        sampler = emcee.EnsembleSampler(nwalkers, ndim, lnprob, pool=pool)
 
-    # run the mcmc
-    sampler.run_mcmc(pos, nstep, progress=progress)
+        # run the mcmc
+        nstepi = min(ncheck,nstep-nstepn)
+        state  = sampler.run_mcmc(pos, nstepi, progress=progress)
+
+        # get the chain, note the final position
+        samples  = sampler.get_chain(flat=False)
+        ln_prob  = sampler.get_log_prob()
+        pos      = np.copy(samples[-1,:,:])
+        
+        # write to backend
+        backend.grow(nstepi,state.blobs)
+        for n in range(nstepi):
+          state.coords   = samples[n,:,:]
+          state.log_prob = ln_prob[n,:]
+          backend.save_step(state,accepted=np.full((nwalkers),True))
+        
+        # increment number of steps
+        nstepn += nstepi
 
   # timing
   tend = time.time()
   print('Retrieval timing (s): ',tend-tstart)
+
+  # check convergence; credit laura mayorga
+  tau = emcee.autocorr.integrated_time(sampler.get_chain(flat=False),quiet=True)
+  if ( np.min( nstep / 50.) < min(tau) ):
+    print(f'rfast warning | major | unconverged chain has  {nstep/50:.0f}=nstep/50 < tau={np.min(tau):.1f}')
+  else:
+    print(f'rfast note | chain converged, ignore any contradictory emcee propaganda; {nstep/50:.0f}=nstep/50 > tau={np.min(tau):.1f}')

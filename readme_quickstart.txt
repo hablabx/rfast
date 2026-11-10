@@ -3,16 +3,7 @@ rfast_gendata.py routine) and software to retrieve on spectral observations, be 
 real or fake (via rfast_retrieve.py). Nearly all aspects of these utilities are managed 
 via the rfast_inputs.scr runscript.
 
-To get started, a user must compile a limited amount of Fortran software that is required 
-for rfast to ingest tables of opacities stored as binary. Within the downloaded (and 
-intact) rfast folder, enter at the command line:
-
-  python -m numpy.f2py -c lblabc_input.f95 -m lblabc_input
-
-This command uses the f2py python package to create a Python module version of the 
-lblabc_input.f95 routine.
-
-Following successful creation of the lblabc_input module, the forward model is run with:
+The forward model is run with:
 
   python rfast_genspec.py rfast_inputs.scr
 

@@ -1,22 +1,24 @@
-# import statements
+# import os and manage threading
+import os
+os.environ["OMP_NUM_THREADS"] = "1" # limits calculations to single thread/processor
+
+# other import statements
 import time
 import shutil
-import os
 import sys
 import numpy             as np
 import matplotlib.pyplot as plt
 from astropy.table       import Table, Column, MaskedColumn
 from astropy.io          import ascii
 from scipy.interpolate   import interp1d
-from rfast_routines      import gen_spec
 from rfast_routines      import gen_spec_grid
-from rfast_routines      import kernel_convol
 from rfast_routines      import init
-from rfast_routines      import init_3d
+from rfast_routines      import init_rt
 from rfast_routines      import inputs
 from rfast_atm_routines  import set_gas_info
-from rfast_atm_routines  import setup_atm
-from rfast_opac_routines import init_cloud_optics
+from rfast_opac_routines import opacities_info
+from rfast_user_models   import init_cloud_optprops
+from rfast_user_models   import Fx
 
 # get input script filename
 if len(sys.argv) >= 2:
@@ -25,72 +27,61 @@ else:
   filename_scr = input("rfast inputs script filename: ") # otherwise ask for filename
 
 # obtain input parameters from script
-fnr,fnn,fns,dirout,Nlev,pmin,pmax,bg,\
-species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,imix,\
-t0,rdtmp,fntmp,skptmp,colt,colpt,psclt,\
+fnr,fnn,fns,dirout,datdir,opcs,Nlev,pmin,pmax,bg,\
+species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,mmr,\
+tpars,rdtmp,fntmp,skptmp,colt,colpt,psclt,\
 species_l,species_c,\
-lams,laml,res,regrid,smpl,opdir,\
-Rp,Mp,gp,a,As,em,\
-grey,phfc,w,g1,g2,g3,pt,dpc,tauc0,lamc0,fc,\
-ray,cld,ref,sct,fixp,pf,fixt,tf,p10,fp10,\
+lams,laml,res,regrid,smpl,\
+Rp,Mp,gp,a,Apars,em,\
+cld,Ncld,opars,cpars,fpars,lamc0,\
+ray,ref,sct,fixp,pf,fixt,tf,p10,fp10,\
 src,\
-alpha,ntg,\
+alpha,ntg,mus,muo,dphi,\
 Ts,Rs,\
-ntype,snr0,lam0,rnd,\
-clr,fmin,mmr,nwalkers,nstep,nburn,thin,restart,progress = inputs(filename_scr)
+ntype,snr0,lam0,npars,rnd,\
+rcmp,cvmr,fmin,\
+nwalkers,nstep,nburn,thin,restart,progress,chkpnt,ncheck,nsamps,\
+randlr,fRlr = inputs(filename_scr)
 
 # set info for all radiatively active gases, including background gas
 Ngas,gasid,mmw0,ray0,nu0,mb,rayb = set_gas_info(bg)
 
 # generate wavelength grids
 Nres           = 3 # no. of res elements to extend beyond grid edges to avoid edge sensitivity (2--4)
-lam,dlam       = gen_spec_grid(lams,laml,np.float_(res),Nres=0)
-lam_hr,dlam_hr = gen_spec_grid(lams,laml,np.float_(res)*smpl,Nres=np.rint(Nres*smpl))
+lam,dlam       = gen_spec_grid(lams,laml,res,Nres=0)
+lam_hr,dlam_hr = gen_spec_grid(lams,laml,res*smpl,Nres=np.rint(Nres*smpl))
+
+# initialize disk integration, direct beam quantities
+threeD,interp_beta = init_rt(src,ntg,datdir)
+rtpars = threeD,interp_beta,mus,muo,dphi
+
+# inform user of key opacities information
+opacities_info(datdir,opcs)
 
 # initialize opacities and convolution kernels
-sigma_interp,cia_interp,ncia,ciaid,kern = init(lam,dlam,lam_hr,species_l,species_c,opdir,pf,tf)
+sigma_interp,cia_interp,ncia,ciaid,kern = init(lam,dlam,lam_hr,dlam_hr,species_l,species_c,datdir,opcs,pf,tf)
 
-# initialize cloud asymmetry parameter, single scattering albedo, extinction efficiency
-gc,wc,Qc = init_cloud_optics(lam_hr,g1,g2,g3,w,lamc0,grey,cld,opdir)
-tauc     = tauc0*Qc
-
-# initialize disk integration quantities
-threeD   = init_3d(src,ntg)
-
-# interpret mixing ratios as mass or volume, based on user input
-mmr = False
-if (imix == 1): mmr = True
+# initialize cloud optical properties
+optin = init_cloud_optprops(cld,Ncld,datdir,lam_hr)
 
 # timing
 tstart = time.time()
 
-# initialize atmospheric model
-#tstarts = time.time()
-p,t,z,grav,f,fb,m,nu = setup_atm(Nlev,Ngas,gasid,mmw0,pmin,pmax,
-                                 t0,rdtmp,fntmp,skptmp,colt,colpt,psclt,
-                                 species_r,f0,rdgas,fnatm,skpatm,colr,colpr,psclr,
-                                 mmr,mb,Mp,Rp,cld,pt,dpc,tauc0,p10,fp10,src,ref,nu0)
-#print('Atmospheric setup timing (s): ',time.time()-tstarts)
+# parameters for calling forward model
+x = f0,pmax,Rp,Mp,gp,Apars,tpars,opars,cpars,fpars,a,alpha,mb,rayb
+y = lam_hr,pmin,Ngas,mmw0,nu0,em,Ts,Rs,ray0,gasid,ncia,ciaid,species_l,species_c,\
+    Rp,sigma_interp,cia_interp,kern,optin,ray,ref,cld,Ncld,lamc0,sct,fixp,pf,fixt,tf,mmr,\
+    p10,fp10,src,rtpars,fntmp,skptmp,colt,colpt,psclt,species_r,fnatm,skpatm,\
+    colr,colpr,psclr,Nlev
 
 # call forward model
-#tstartg = time.time()
-F1_hr,F2_hr = gen_spec(Nlev,Rp,a,As,em,p,t,t0,m,z,grav,Ts,Rs,ray,ray0,rayb,f,fb,
-                       mmw0,mmr,ref,nu,alpha,threeD,
-                       gasid,ncia,ciaid,species_l,species_c,
-                       cld,sct,phfc,fc,pt,dpc,gc,wc,tauc,
-                       src,sigma_interp,cia_interp,lam_hr,pf=pf,tf=tf)
-#print('Spectral modeling timing (s): ',time.time()-tstartg)
-
-# degrade resolution
-F1   = kernel_convol(kern,F1_hr)
-F2   = kernel_convol(kern,F2_hr)
+F1,F2 = Fx(x,y,rdtmp=rdtmp,rdgas=rdgas,atm_mod=False)
 
 # timing
-tend = time.time()
-print('Total setup and forward model timing (s), spectral points: ',tend-tstart,lam_hr.shape[0])
+print('Total setup and forward model timing (ms), spectral points: ',(time.time()-tstart)*1e3,lam_hr.shape[0])
 
 # write data file
-if (src == 'diff' or src == 'cmbn'):
+if (src == 'diff' or src == 'cmbn' or src == 'drct'):
   names = ['wavelength (um)','d wavelength (um)','albedo','flux ratio']
 if (src == 'thrm'):
   names = ['wavelength (um)','d wavelength (um)','Tb (K)','flux (W/m**2/um)']
@@ -116,7 +107,7 @@ if (src == 'trns'):
   print("Radius at p10 (Re): ",r_interp(np.log(p10)))
 
 # plot raw spectrum
-if (src == 'diff' or src == 'scnd' or src == 'cmbn' or src == 'phas'):
+if (src == 'diff' or src == 'scnd' or src == 'cmbn' or src == 'phas' or src == 'drct'):
   ylab = 'Planet-to-Star Flux Ratio'
 if (src == 'thrm'):
   ylab = r'Specific flux (W/m$^2$/${\rm \mu}$m)'
