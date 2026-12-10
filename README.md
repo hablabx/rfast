@@ -5,11 +5,11 @@ Below, there is a description of how to
 generate a simulated spectrum, add noise, perform inverse modeling, 
 and plot results (also contained in the readme_quickstart).
 
-Software provided here requires a co-located input datafolder named 
-"hires_opacities", which can be downloaded from the Dropbox site 
-linked here:
+Software provided here requires a co-located input data folder (path specified to the 
+`datdir` variable in the rfast inputs file), which can be downloaded from Zenodo here:
+https://zenodo.org/records/25064475
 
-https://hablabnet.wordpress.com/research/#data-software
+After downloading the input data zip file, unzip it and pass the path to your inputs script.
 
 ## Running an rfast Retrieval
 
